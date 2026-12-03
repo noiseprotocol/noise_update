@@ -83,12 +83,3 @@ For non-XOF like SHA2, we convert it to an XOF as follows:
   loop:
     output = HASH(k || "X")
     nk = HASH(k || "N")
-
-
-
-Hey Matteo, thanks for updating the spec, a couple potential tweaks:
-  - A pad could append 0x01 then zeros only if an I? or an output comes before it in its segment. Otherwise it appends zeros only, and nothing on an aligned state.  This would meaningfully affect PrfKM {I(key) P I? O(output)}.
-  - Make the implicit label use 0x01.  Someone using the implicit labelling wants things to look simple and clean probably, thinking about Jason/Wireguard for example.  NoiseVX would hash its own pattern, so it wouldn't use an explicit SHO pattern.  (I'd adding that to document.)
-  (- Short-output optimization for SHA2: Allow if the segment has no VLI, and it's the last output in the segment, which would be the ratchet except for the final segment?  Maybe not worth it.)
-
-I'm working through a "NoiseVX" I think this will fit well, since each message has a variable-length payload we can ratchet after each one.  I'll put that in our Google doc.
