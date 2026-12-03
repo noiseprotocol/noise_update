@@ -1,3 +1,4 @@
+# NoiseVX 2026
 
 ## Low-Level Patterns and Algorithm Descriptors
 
@@ -17,6 +18,7 @@ A low-level pattern uses numbers to label types of algorithms and keys using tha
 | `...`      | End of the pre-messages                                      |
 
 
+```
 Example Noise patterns:
 
 XX:
@@ -56,7 +58,7 @@ Low-level pattern for X1X1 with KEM-only, e.g. 1:MLKEM1024:
   < 1.2(1), 1(2), 1.3
   > 1.4(3), 1(4), 1.5
   < 1.6(5), 1(6)
-
+```
 
 To form this into a pattern name, encode it by removing line breaks and spaces, then concatenate it with the "NoiseVX2026:" prefix and a list of algorithm names, which correspond to the numbered algorithms, with encryption and hash algorithms at the end:
 
