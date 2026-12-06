@@ -98,6 +98,7 @@ SymmetricState(Cipher, StatefulHashObject: types)
 
 The NoiseVX patterns are shown below (left column), next to the Noise patterns they derive from (right column).  The main differences are omitting the "ss" token and "noss" modifier and the reordering of e,skem in NK, KK, X1K, and IK. 
 
+```
   N:                              N:
     <- s                            <- s
     ...                             ...
@@ -172,6 +173,7 @@ The NoiseVX patterns are shown below (left column), next to the Noise patterns t
     -> e, s                         -> e, s
     <- ekem, skem, s                <- e, ee, se, s
     -> skem                         -> es
+```
 
 ## Handshake State Machine:
 
