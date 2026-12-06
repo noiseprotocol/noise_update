@@ -1,85 +1,232 @@
-# NoiseVX 2026
+# NoiseVX
 
-## Low-Level Patterns and Algorithm Descriptors
+## Overview: Differences from Noise
 
-A low-level pattern uses numbers to label types of algorithms and keys using that algorithms.  It then specifies operations using those keys:
+NoiseVX is an experimental modification of the Noise Protocol Framework to support KEMs instead of DH.  NoiseVX also modifies hashing of keys and handshake transcript using a simpler, more efficient design based on a single **Stateful Hash Object**.
 
-| Form       | Meaning                                                      |
-|------------|--------------------------------------------------------------|
-| `X.Y`      | Send long-term public key `Y` of algorithm `X`          |
-| `X.Y$`     | Send random public key `Y` of algorithm `X`             |
-| `X.Y(Z)`   | Send KEM ciphertext `Y`, encapsulated to key `Z`        |
-| `{token}`  | Send `token` in clear although a key has been derived   |
-| `X(Y1,Y2)` | Mix in DH of keys `Y1` and `Y2` of algorithm `X` (earlier first)         |
-| `X(Y)`     | Mix in the secret of ciphertext `Y` of algorithm `X`    |
-| `X(Y)`     | Signature by key `Y` over transcript hash using algorithm `X`  |
-| `psk`      | Mix in the pre-shared key                                    |
-| `>`, `<`   | Start of a message, giving its direction                     |
-| `...`      | End of the pre-messages                                      |
+In more detail, NoiseVX has these differences:
 
+  - Replaces DH patterns with KEM equivalents
+    - The patterns are similar except for small tweaks: swapping "e, skem" order in 4 patterns to allow for encrypting ephemerals (as in PQ-Noise), and removing "ss"
+    - Hybrid KEMs support combining DH with other KEMs (e.g. lattice KEMs + curve DH)
+
+  - Simpler and more consistent handling of ephemeral public keys:
+    - In Noise, ephemeral public keys are sometimes hashed via MixKey to provide nonces, e.g. with PSKs; otherwise the shared secrets derived from them are assumed to provide nonce randomization.  In NoiseVX, explicit nonces are added to remove this fragile dependency on DH properties.
+    - In Noise, these values were not encrypted; in NoiseVX they are, if a key exists (e.g. the 4 patterns mentioned above).
+
+  - Noise had separate key and hash chains.  NoiseVX has a single **Stateful Hash Object** that hashes all inputs, maintained as a running hash within each message and a ratcheted chaining value between messages.  This provides simpler security properties (all keys and transcript affect all future outputs) and is more efficient.
+
+## Symmetric Cryptography
+
+The NoiseVX SymmetricState is build on a StatefulHashObject (SHO) API which abstracts the properties of a stateful hashing layer with initialization and ratcheting.  In turn, SHO is build on an underlying XofHashObject which abstracts the idea of a stateful XOF object.  An XOF like SHAKE128 with a new/update/finalize API directly fits this API; a Merkle-Damgard hash like SHA256 needs some adaptation to fit.
 
 ```
-Example Noise patterns:
+XofHashObject(XOF):
+  - Constants: BLOCK_LENGTH, DIGEST_LENGTH
+    - E.g. SHAKE128 has BLOCK_LENGTH 168 and DIGEST_LENGTH 32
+  - API: 
+    - new(data) -> new XofHashObject(data)
+    - update(data)
+    - finalize_digest() -> bytes[DIGEST_LENGTH]
+    - finalize(length) -> bytes[length]
+    - clone() -> XofHashObject
 
-XX:
-  -> e
-  <- e, ee, s, es
-  -> s, se
+XofHashObject(MerkleDamgard):
+  - Constants: BLOCK_LENGTH, DIGEST_LENGTH
+    - E.g. SHA256 has BLOCK_LENGTH 64 and DIGEST_LENGTH 32
+  - State
+    - md : MerkleDamgard object with new(data), update(data), finalize() -> bytes[DIGEST_LENGTH]
+  - API: 
+    - new(data) -> new XofHashObject(data)
+      - self.md = new MD(data)
+    - update(data)
+      - self.md.update(data)
+    - finalize_digest() -> bytes[DIGEST_LENGTH]:
+      - return self.md.finalize() # DIGEST_LENGTH
+    - finalize(length) -> bytes[length]:
+      - cv = self.md.finalize()  # DIGEST_LENGTH
+      - output = bytes()
+      - while output.length() < length:
+        - output += MD.new(cv ||"X").finalize()
+        - cv = MD.new(cv || "N").finalize()
+      return output[..length]
+    - clone() -> XofHashObject
 
-X1X1:
-  -> e
-  <- e, ee, s
-  -> es, s
-  <- se
+StatefulHashObject
+  - State:
+    - xho: XofHashObject 
+  - API: 
+    - new(protocol_name):
+      - iv = XHO.new(ZEROS[XHO.BLOCK_LENGTH-1] || 0x01 || protocol_name).finalize_digest()
+      - self.xho = XHO.new(iv || ZEROS[XHO.BLOCK_LENGTH - XHO.DIGEST_LENGTH])
+    - input(data):
+      - self.xho.update(data)
+    - output(length):
+      - return self.xho.clone().finalize(length)
+    - ratchet()
+      - cv = self.xho.finalize(XHO.DIGEST_LENGTH)
+      - self.xho = XHO.new(cv)
+    - output_and_ratchet(length)
+      - output, cv = self.xho.finalize(length + XHO.DIGEST_LENGTH)
+      - self.xho = XHO.new(cv)
+      - return output
 
-
-Example low-level patterns, with 1:X25519:
-
-XX:
-  > 1.1$
-  < 1.2$, 1(1,2), 1.3, 1(1,3)
-  > 1.4, 1(2,4)
-
-X1X1:
-  > 1.1$
-  < 1.2$, 1(1,2), 1.3
-  > 1(1,3), 1.4
-  < 1(2,4)
-
-Low-level pattern for XX with signatures, with 1:X25519, 2:Ed25519:
-
-  > 1.1$
-  < 1.2$, 1(1,2), 2.1, 2(1)
-  > 2.2, 2(2)
-
-Low-level pattern for X1X1 with KEM-only, e.g. 1:MLKEM1024:
-
-  > 1.1$
-  < 1.2(1), 1(2), 1.3
-  > 1.4(3), 1(4), 1.5
-  < 1.6(5), 1(6)
+SymmetricState(Cipher, StatefulHashObject: types)
+  - State
+    - sho: StatefulHashObject
+    - has_key: boolean, set to false
+  - API: 
+    - new(protocol_name) -> new SymmetricState:
+      - self.sho = StatefulHashObject.new(protocol_name)
+    - set_key()
+      - self.has_key = true 
+    - hash(data):
+      - self.sho.input(data)
+    - process(data):
+      - if self.has_key:
+        - key = self.sho.output(32)
+        - data = Cipher.encrypt(key, data, 0)
+      - self.hash(data)
+    - ratchet():
+      - self.sho.ratchet()
+    - finish():
+      - key1, key2, handshake_hash = self.sho.output_and_ratchet(64 + XHO.DIGEST_LENGTH)
+      - return key1, key2, handshake_hash
 ```
 
-To form this into a pattern name, encode it by removing line breaks and spaces, then concatenate it with the "NoiseVX2026:" prefix and a list of algorithm names, which correspond to the numbered algorithms, with encryption and hash algorithms at the end:
+## Patterns
 
-    NoiseVX2026:1.1$<1.2$,1(1,2),1.3,1(1,3)>1.4,1(2,4):X25519,ChaChaPoly,SHAKE256
+The NoiseVX patterns are shown below (left column), next to the Noise patterns they derive from (right column).  The main differences are omitting the "ss" token and "noss" modifier and the reordering of e,skem in NK, KK, X1K, and IK. 
 
+  N:                              N:
+    <- s                            <- s
+    ...                             ...
+    -> skem                         -> e, es
 
-## Hashing
+  NN:                             NN:
+    -> e                            -> e
+    <- ekem                         <- e, ee
+
+  NK:                             NK:
+    <- s                            <- s
+    ...                             ...
+    -> skem, e                      -> e, es
+    <- ekem                         <- e, ee
+
+  NX1:                            NX1:
+    -> e                            -> e
+    <- ekem, s                      <- e, ee, s
+    -> skem                         -> es
+
+  X1N:                            X1N:
+    -> e                            -> e
+    <- ekem                         <- e, ee
+    -> s                            -> s
+    <- skem                         <- se
+
+  X1K:                            X1K:
+    <- s                            <- s
+    ...                             ...
+    -> skem, e                      -> e, es
+    <- ekem                         <- e, ee
+    -> s                            -> s
+    <- skem                         <- se
+
+  X1X1:                           X1X1:
+    -> e                            -> e
+    <- ekem, s                      <- e, ee, s
+    -> skem, s                      -> es, s
+    <- skem                         <- se
+
+  KN:                             KN:
+    -> s                            -> s
+    ...                             ...
+    -> e                            -> e
+    <- ekem, skem                   <- e, ee, se
+
+  KK:                             KKnoss:
+    -> s                            -> s
+    <- s                            <- s
+    ...                             ...
+    -> skem, e                      -> e, es
+    <- ekem, skem                   <- e, ee, se
+
+  KX1:                            KX1:
+    -> s                            -> s
+    ...                             ...
+    -> e                            -> e
+    <- ekem, skem, s                <- e, ee, se, s
+    -> skem                         -> es
+
+  IN:                             IN:
+    -> e, s                         -> e, s
+    <- ekem, skem                   <- e, ee, se
+
+  IK:                             IKnoss:
+    <- s                            <- s
+    ...                             ...
+    -> skem, e, s                   -> e, es, s
+    <- ekem, skem                   <- e, ee, se
+
+  IX1:                            IX1:
+    -> e, s                         -> e, s
+    <- ekem, skem, s                <- e, ee, se, s
+    -> skem                         -> es
+
+## Handshake State Machine:
+
 ```
-iv = HASH(ZEROS[BLOCKLEN-1] ‖ 0x01 ‖ pattern_name)
-prefix = iv ‖ ZEROS[BLOCKLEN]
-repeat:
-  output_key = XOF(prefix || inputs)
-  transcript_hash = XOF(prefix || inputs)
-  payload_key, prefix = XOF(prefix || inputs)  # end of message
-payload_key, alice_key, bob_key = XOF(prefix || inputs)  # end of handshake
- ```
+HandshakeState:
+  - State:
+    - sym: SymmetricState
+    - initiator: bool
+    - message_patterns: a sequence of message patterns
+  - Initialize(protocol_name, initiator, prologue, s, e, rs, re)
+    - self.sym = SymmetricState.new(protocol_name)
+    - self.sym.hash(prologue)
+    - self.sym.ratchet()
+    - self.sym.hash(public_key) ... # for each premessage public key
+  - WriteMessage(payload):
+    -If first message sent from this party:
+      - self.sym.hash(RANDOM(16))
+    - For each token:
+      - e: self.sym.process(ephemeral public key)
+      - s: self.sym.process(static public key)
+      - ekem:
+        - self.sym.process(ciphertext)
+        - self.sym.hash(shared secret)
+        - self.sym.set_key()
+      - skem:
+        - self.sym.process(ciphertext)
+        - self.sym.hash(shared secret)
+        - self.sym.set_key()
+    - self.sym.process(payload)
+    - if last_message:
+      - return initiator_enc_key, responder_enc_key, handshake_hash = self.sym.finish()
+    - else:
+      - self.sym.ratchet()
+```
 
-The inputs are just successively appended to the hash input.  Outputs i.e. keys or transcript hashes for signatures are produced by just cloning the current state and then finalizing the XOF.  At the end of each message 2 keys are taken as XOF output: a payload key, and a next prefix.  At the end of the handshake 2 keys are taken, one for each direction.
+## Crypto Algorithms
 
-For non-XOF like SHA2, we convert it to an XOF as follows:
-  k = HASH(prefix || inputs)
-  loop:
-    output = HASH(k || "X")
-    nk = HASH(k || "N")
+KEMs
+  - "MLKEM1024"
+
+Hybrid KEMs
+  - Concatenate public keys, ciphertexts/ephemerals, and shared secrets in the listed order before passing them to the SymmetricState:
+    - "MLKEM1024+X448"
+    - "MLKEM1024+P521"
+  - Note that NoiseVX always generates a fresh DH ephemeral as part of the KEM ciphertext, rather than reusing ephemerals as in Noise
+
+Ciphers
+  - "AES256GCM"
+  - "ChaChaPoly"
+
+Hashes
+  - "SHA256" (MerkleDamgard, DIGEST_LENGTH=32, BLOCK_LENGTH=64)
+  - "SHA512" (MerkleDamgard, DIGEST_LENGTH=64, BLOCK_LENGTH=128)
+  - "SHAKE128" (XOF, DIGEST_LENGTH=32, BLOCK_LENGTH=168)
+  - "SHAKE256" (XOF, DIGEST_LENGTH=64, BLOCK_LENGTH=136)
+
+Naming
+  - The naming convention concatenates pattern and algorithm names in the same way as noise, e.g. "NoiseVX_X1X1_MLKEM1024+X448_AES256GCM_SHAKE128"
