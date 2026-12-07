@@ -217,3 +217,65 @@ pub trait Kem: Send + Sync {
     #[must_use = "returned value includes needed length value for output slice"]
     fn decapsulate(&self, ciphertext: &[u8], shared_secret_out: &mut [u8]) -> Result<usize, Error>;
 }
+
+/// A KEM key pair for the "mlkem" modifier, used for both static and ephemeral keys.
+///
+/// Unlike [`Kem`], which only serves the ephemeral "hfs" exchange, this can load a stored private
+/// key, and takes all randomness from the caller so that handshakes are reproducible in tests.
+///
+/// For a hybrid of ML-KEM and a DH function, every value is the ML-KEM part followed by the DH
+/// part.
+#[cfg(feature = "mlkem")]
+pub trait KemKey: Send + Sync {
+    /// The length in bytes of a public key.
+    fn pub_len(&self) -> usize;
+
+    /// The length in bytes of a private key, which is the seed the key pair is derived from.
+    fn priv_len(&self) -> usize;
+
+    /// The length in bytes of a ciphertext.
+    fn ciphertext_len(&self) -> usize;
+
+    /// The length in bytes of a shared secret.
+    fn shared_secret_len(&self) -> usize;
+
+    /// The number of random bytes one encapsulation consumes.
+    fn encaps_randomness_len(&self) -> usize;
+
+    /// Set the private key, deriving the public key from it.
+    ///
+    /// # Errors
+    /// Returns `Error::Kem` if `privkey` is not `priv_len()` bytes.
+    fn set(&mut self, privkey: &[u8]) -> Result<(), Error>;
+
+    /// Get the public key.
+    fn pubkey(&self) -> &[u8];
+
+    /// Get the private key.
+    fn privkey(&self) -> &[u8];
+
+    /// Check a public key received from a peer.
+    ///
+    /// # Errors
+    /// Returns `Error::Kem` if the key is the wrong length or fails the checks the KEM requires
+    /// before encapsulating to it.
+    fn validate_pubkey(&self, pubkey: &[u8]) -> Result<(), Error>;
+
+    /// Encapsulate to `pubkey` using exactly `encaps_randomness_len()` bytes of `randomness`.
+    ///
+    /// # Errors
+    /// Returns `Error::Kem` if the public key is invalid.
+    fn encapsulate(
+        &mut self,
+        randomness: &[u8],
+        pubkey: &[u8],
+        shared_secret_out: &mut [u8],
+        ciphertext_out: &mut [u8],
+    ) -> Result<(), Error>;
+
+    /// Decapsulate `ciphertext` with this key pair's private key.
+    ///
+    /// # Errors
+    /// Returns `Error::Kem` if the ciphertext is malformed.
+    fn decapsulate(&self, ciphertext: &[u8], shared_secret_out: &mut [u8]) -> Result<(), Error>;
+}

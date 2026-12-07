@@ -45,6 +45,9 @@ pub struct HandshakeState {
     pub(crate) kem: Option<Box<dyn Kem>>,
     #[cfg(feature = "hfs")]
     pub(crate) kem_re: Option<[u8; MAXKEMPUBLEN]>,
+    /// Local KEM key pairs, present iff the handshake uses the "mlkem" modifier.
+    #[cfg(feature = "mlkem")]
+    pub(crate) mlkem: Option<crate::mlkem::MlkemKeys>,
     pub(crate) my_turn: bool,
     pub(crate) message_patterns: MessagePatterns,
     pub(crate) pattern_position: usize,
@@ -60,6 +63,8 @@ struct HandshakeCheckpoint {
 
 impl HandshakeState {
     #[allow(clippy::too_many_arguments)]
+    // The "mlkem" feature enlarges MAXDHLEN so that these buffers can hold KEM public keys.
+    #[cfg_attr(feature = "mlkem", allow(clippy::large_types_passed_by_value))]
     pub(crate) fn new(
         rng: Box<dyn Random>,
         cipherstate: CipherState,
@@ -156,6 +161,8 @@ impl HandshakeState {
             kem: None,
             #[cfg(feature = "hfs")]
             kem_re: None,
+            #[cfg(feature = "mlkem")]
+            mlkem: None,
             my_turn: initiator,
             message_patterns: tokens.msg_patterns,
             pattern_position: 0,
@@ -167,6 +174,12 @@ impl HandshakeState {
     }
 
     pub(crate) fn pub_len(&self) -> usize {
+        #[cfg(feature = "mlkem")]
+        {
+            if let Some(mlkem) = &self.mlkem {
+                return mlkem.e.pub_len();
+            }
+        }
         self.s.pub_len()
     }
 
@@ -234,11 +247,19 @@ impl HandshakeState {
         }
     }
 
+    #[cfg_attr(feature = "mlkem", allow(clippy::too_many_lines))]
     fn _write_message(&mut self, payload: &[u8], message: &mut [u8]) -> Result<usize, Error> {
         if !self.my_turn {
             return Err(StateProblem::NotTurnToWrite.into());
         } else if self.pattern_position >= self.message_patterns.len() {
             return Err(StateProblem::HandshakeAlreadyFinished.into());
+        }
+
+        #[cfg(feature = "mlkem")]
+        {
+            if self.mlkem.is_some() {
+                return self._write_message_mlkem(payload, message);
+            }
         }
 
         let mut byte_index = 0;
@@ -323,6 +344,11 @@ impl HandshakeState {
                     )?;
                     self.symmetricstate.mix_key(&kem_output[..kem.shared_secret_len()]);
                 },
+                // These tokens only exist in "mlkem" patterns, which are handled above.
+                #[cfg(feature = "mlkem")]
+                Token::Ekem | Token::Skem | Token::R => {
+                    return Err(StateProblem::MissingKeyMaterial.into());
+                },
             }
         }
 
@@ -364,6 +390,7 @@ impl HandshakeState {
         }
     }
 
+    #[cfg_attr(feature = "mlkem", allow(clippy::too_many_lines))]
     fn _read_message(&mut self, message: &[u8], payload: &mut [u8]) -> Result<usize, Error> {
         if message.len() > MAXMSGLEN {
             return Err(Error::Input);
@@ -372,6 +399,14 @@ impl HandshakeState {
         } else if self.pattern_position >= self.message_patterns.len() {
             return Err(StateProblem::HandshakeAlreadyFinished.into());
         }
+
+        #[cfg(feature = "mlkem")]
+        {
+            if self.mlkem.is_some() {
+                return self._read_message_mlkem(message, payload);
+            }
+        }
+
         let last = self.pattern_position == (self.message_patterns.len() - 1);
 
         let pub_len = self.e.pub_len();
@@ -452,6 +487,11 @@ impl HandshakeState {
                     self.symmetricstate.mix_key(&kem_output[..kem.shared_secret_len()]);
                     ptr = &ptr[read_len..];
                 },
+                // These tokens only exist in "mlkem" patterns, which are handled above.
+                #[cfg(feature = "mlkem")]
+                Token::Ekem | Token::Skem | Token::R => {
+                    return Err(StateProblem::MissingKeyMaterial.into());
+                },
             }
         }
 
@@ -490,7 +530,7 @@ impl HandshakeState {
     /// pattern, for example).
     #[must_use]
     pub fn get_remote_static(&self) -> Option<&[u8]> {
-        self.rs.get().map(|rs| &rs[..self.s.pub_len()])
+        self.rs.get().map(|rs| &rs[..self.pub_len()])
     }
 
     /// Get the handshake hash.

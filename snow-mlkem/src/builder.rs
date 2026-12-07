@@ -176,6 +176,17 @@ impl<'builder> Builder<'builder> {
     /// * `InitError(InitStage::GetDhImpl)` if the DH implementation failed to resolve.
     pub fn generate_keypair(&self) -> Result<Keypair, Error> {
         let mut rng = self.resolver.resolve_rng().ok_or(InitStage::GetRngImpl)?;
+        #[cfg(feature = "mlkem")]
+        {
+            if self.params.handshake.is_mlkem() {
+                // An "mlkem" private key is the seed its key pair is derived from.
+                let mut kem = self.resolve_kem_key()?;
+                let mut private = vec![0_u8; kem.priv_len()];
+                rng.try_fill_bytes(&mut private)?;
+                kem.set(&private)?;
+                return Ok(Keypair { private, public: kem.pubkey().to_vec() });
+            }
+        }
         let mut dh = self.resolver.resolve_dh(&self.params.dh).ok_or(InitStage::GetDhImpl)?;
         let mut private = vec![0_u8; dh.priv_len()];
         let mut public = vec![0_u8; dh.pub_len()];
@@ -212,6 +223,13 @@ impl<'builder> Builder<'builder> {
 
         if self.rs.is_none() && self.params.handshake.pattern.need_known_remote_pubkey(initiator) {
             return Err(Prerequisite::RemotePublicKey.into());
+        }
+
+        #[cfg(feature = "mlkem")]
+        {
+            if self.params.handshake.is_mlkem() {
+                return self.build_mlkem(initiator);
+            }
         }
 
         let rng = self.resolver.resolve_rng().ok_or(InitStage::GetRngImpl)?;
@@ -290,6 +308,73 @@ impl<'builder> Builder<'builder> {
         )?;
         Self::resolve_kem(self.resolver, &mut hs)?;
         Ok(hs)
+    }
+
+    #[cfg(feature = "mlkem")]
+    fn resolve_kem_key(&self) -> Result<Box<dyn crate::types::KemKey>, Error> {
+        let kem = self.params.kem.ok_or(InitStage::GetKemImpl)?;
+        Ok(self.resolver.resolve_kem_key(&kem, &self.params.dh).ok_or(InitStage::GetKemImpl)?)
+    }
+
+    /// `build` for a protocol that uses the "mlkem" modifier. Static and ephemeral keys are KEM
+    /// key pairs: `local_private_key` takes the private seed, `remote_public_key` the KEM public
+    /// key.
+    #[cfg(feature = "mlkem")]
+    fn build_mlkem(self, initiator: bool) -> Result<HandshakeState, Error> {
+        use crate::mlkem::MlkemKeys;
+
+        let rng = self.resolver.resolve_rng().ok_or(InitStage::GetRngImpl)?;
+        let cipher =
+            self.resolver.resolve_cipher(&self.params.cipher).ok_or(InitStage::GetCipherImpl)?;
+        let hash = self.resolver.resolve_hash(&self.params.hash).ok_or(InitStage::GetHashImpl)?;
+        let cipher1 =
+            self.resolver.resolve_cipher(&self.params.cipher).ok_or(InitStage::GetCipherImpl)?;
+        let cipher2 =
+            self.resolver.resolve_cipher(&self.params.cipher).ok_or(InitStage::GetCipherImpl)?;
+        let handshake_cipherstate = CipherState::new(cipher);
+        let cipherstates = CipherStates::new(CipherState::new(cipher1), CipherState::new(cipher2))?;
+
+        let mut s_kem = self.resolve_kem_key()?;
+        let mut e_kem = self.resolve_kem_key()?;
+
+        if matches!(self.s, Some(k) if k.len() != s_kem.priv_len())
+            || matches!(self.e_fixed, Some(k) if k.len() != e_kem.priv_len())
+            || matches!(self.rs, Some(k) if k.len() != s_kem.pub_len() || k.len() > MAXDHLEN)
+        {
+            return Err(InitStage::ValidateKeyLengths.into());
+        }
+
+        let s = match self.s {
+            Some(k) => {
+                s_kem.set(k)?;
+                Some(s_kem)
+            },
+            None => None,
+        };
+        if let Some(fixed_k) = self.e_fixed {
+            e_kem.set(fixed_k)?;
+        }
+
+        let mut psks = [None::<[u8; PSKLEN]>; 10];
+        for (i, psk) in self.psks.iter().enumerate() {
+            if let Some(key) = *psk {
+                psks[i] = Some(*key);
+            }
+        }
+
+        HandshakeState::new_mlkem(
+            rng,
+            handshake_cipherstate,
+            hash,
+            MlkemKeys::new(s, e_kem)?,
+            self.e_fixed.is_some(),
+            self.rs,
+            initiator,
+            self.params,
+            &psks,
+            self.plog.unwrap_or(&[]),
+            cipherstates,
+        )
     }
 
     #[cfg(not(feature = "hfs"))]

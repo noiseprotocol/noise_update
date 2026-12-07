@@ -80,6 +80,17 @@ pub enum PatternProblem {
     /// Invalid KEM type.
     /// Check that there are no typos and that any feature flags you might need are toggled
     UnsupportedKemType,
+    #[cfg(feature = "mlkem")]
+    /// The `mlkem` modifier must be the last modifier in the pattern name (e.g. `NNpsk0+mlkem`),
+    /// because it rewrites the tokens that earlier modifiers added.
+    MlkemModifierNotLast,
+    #[cfg(feature = "mlkem")]
+    /// The `mlkem` modifier cannot be applied to this pattern: it has an `ss` token, or a
+    /// key-agreement token that would have to be sent by the party who owns the key.
+    MlkemUnsupportedPattern,
+    #[cfg(feature = "mlkem")]
+    /// The `noss` modifier was applied to a pattern it does not support.
+    NossUnsupportedPattern,
 }
 
 impl From<PatternProblem> for Error {

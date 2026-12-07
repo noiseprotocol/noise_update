@@ -46,6 +46,10 @@ pub enum DHChoice {
     #[cfg(feature = "p256")]
     /// The P-256 elliptic curve.
     P256,
+    #[cfg(feature = "mlkem")]
+    /// No DH function at all: an "mlkem" protocol that names only a KEM (e.g. `MLKEM768`).
+    /// This never appears in a protocol name.
+    NoDh,
 }
 
 impl FromStr for DHChoice {
@@ -133,6 +137,21 @@ impl FromStr for HashChoice {
 pub enum KemChoice {
     /// The 1024-bit Kyber variant.
     Kyber1024,
+    #[cfg(feature = "mlkem")]
+    /// ML-KEM-768 (FIPS 203), for the "mlkem" modifier.
+    MlKem768,
+    #[cfg(feature = "mlkem")]
+    /// ML-KEM-1024 (FIPS 203), for the "mlkem" modifier.
+    MlKem1024,
+}
+
+#[cfg(feature = "mlkem")]
+impl KemChoice {
+    /// Whether this KEM is one that the "mlkem" modifier accepts.
+    #[must_use]
+    pub fn is_mlkem(self) -> bool {
+        matches!(self, KemChoice::MlKem768 | KemChoice::MlKem1024)
+    }
 }
 
 #[cfg(feature = "hfs")]
@@ -143,6 +162,10 @@ impl FromStr for KemChoice {
         use self::KemChoice::*;
         match s {
             "Kyber1024" => Ok(Kyber1024),
+            #[cfg(feature = "mlkem")]
+            "MLKEM768" => Ok(MlKem768),
+            #[cfg(feature = "mlkem")]
+            "MLKEM1024" => Ok(MlKem1024),
             _ => Err(PatternProblem::UnsupportedKemType.into()),
         }
     }
@@ -234,25 +257,18 @@ impl FromStr for NoiseParams {
 
     #[cfg(feature = "hfs")]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let mut split = s.split('_').peekable();
+        let mut split = s.split('_');
+        let base = split.next().ok_or(PatternProblem::TooFewParameters)?.parse()?;
+        let handshake: HandshakeChoice =
+            split.next().ok_or(PatternProblem::TooFewParameters)?.parse()?;
+        let (dh, kem) =
+            Self::parse_dh_section(&handshake, split.next().ok_or(PatternProblem::TooFewParameters)?)?;
         let p = NoiseParams::new(
             s.to_owned(),
-            split.next().ok_or(PatternProblem::TooFewParameters)?.parse()?,
-            split.next().ok_or(PatternProblem::TooFewParameters)?.parse()?,
-            split
-                .peek()
-                .ok_or(PatternProblem::TooFewParameters)?
-                .split('+')
-                .nth(0)
-                .ok_or(PatternProblem::TooFewParameters)?
-                .parse()?,
-            split
-                .next()
-                .ok_or(PatternProblem::TooFewParameters)?
-                .split_once('+')
-                .map(|x| x.1)
-                .map(str::parse)
-                .transpose()?,
+            base,
+            handshake,
+            dh,
+            kem,
             split.next().ok_or(PatternProblem::TooFewParameters)?.parse()?,
             split.next().ok_or(PatternProblem::TooFewParameters)?.parse()?,
         );
@@ -260,11 +276,59 @@ impl FromStr for NoiseParams {
             return Err(PatternProblem::TooManyParameters.into());
         }
 
-        // Validate that a KEM is specified iff the hfs modifier is present
-        if p.handshake.is_hfs() != p.kem.is_some() {
+        // Validate that a KEM is specified iff a modifier that uses one is present
+        #[cfg(not(feature = "mlkem"))]
+        let needs_kem = p.handshake.is_hfs();
+        #[cfg(feature = "mlkem")]
+        let needs_kem = p.handshake.is_hfs() || p.handshake.is_mlkem();
+        if needs_kem != p.kem.is_some() {
             return Err(PatternProblem::TooFewParameters.into());
         }
         Ok(p)
+    }
+}
+
+#[cfg(feature = "hfs")]
+impl NoiseParams {
+    /// Parse the public-key section of a protocol name.
+    ///
+    /// * Plain Noise: a DH name (`25519`).
+    /// * "hfs" modifier: a DH name, then a KEM name (`25519+Kyber1024`).
+    /// * "mlkem" modifier: an ML-KEM name, optionally followed by a DH name to make a hybrid
+    ///   (`MLKEM768` or `MLKEM768+448`).
+    #[allow(unused_variables)]
+    fn parse_dh_section(
+        handshake: &HandshakeChoice,
+        section: &str,
+    ) -> Result<(DHChoice, Option<KemChoice>), Error> {
+        let (first, second) = match section.split_once('+') {
+            Some((first, second)) => (first, Some(second)),
+            None => (section, None),
+        };
+
+        #[cfg(feature = "mlkem")]
+        if handshake.is_mlkem() {
+            let kem: KemChoice = first.parse()?;
+            if !kem.is_mlkem() {
+                return Err(PatternProblem::UnsupportedKemType.into());
+            }
+            // TOTHINK: the draft's example "MLKEM768+P521" uses a DH name that Noise does not
+            // define. Any DH function this build knows is accepted here: 25519, 448, and P256
+            // if that feature is on.
+            let dh = match second {
+                Some(name) => name.parse()?,
+                None => DHChoice::NoDh,
+            };
+            return Ok((dh, Some(kem)));
+        }
+
+        let kem: Option<KemChoice> = second.map(str::parse).transpose()?;
+        #[cfg(feature = "mlkem")]
+        if kem.is_some_and(KemChoice::is_mlkem) {
+            // ML-KEM is only wired up for the "mlkem" modifier, not for "hfs".
+            return Err(PatternProblem::UnsupportedKemType.into());
+        }
+        Ok((first.parse()?, kem))
     }
 }
 
@@ -387,5 +451,146 @@ mod tests {
             Error::Pattern(PatternProblem::TooManyParameters),
             "Noise_XXpsk0_25519_AESGCM_SHA256_HackThePlanet".parse::<NoiseParams>().unwrap_err()
         );
+    }
+}
+
+#[cfg(all(test, feature = "mlkem"))]
+mod mlkem_tests {
+    use super::*;
+    use core::convert::TryFrom;
+
+    /// Render a pattern the way `NoiseMLKEM.md` writes it, with messages separated by " / ".
+    fn render(handshake: &str) -> Result<String, Error> {
+        let choice: HandshakeChoice = handshake.parse()?;
+        let tokens = HandshakeTokens::try_from(&choice)?;
+        let name = |token: &Token| match *token {
+            Token::E => "e".to_owned(),
+            Token::S => "s".to_owned(),
+            Token::Psk(_) => "psk".to_owned(),
+            Token::Ekem => "ekem".to_owned(),
+            Token::Skem => "skem".to_owned(),
+            Token::R => "r".to_owned(),
+            other => format!("{other:?}"),
+        };
+        let list = |tokens: &[Token]| tokens.iter().map(name).collect::<Vec<_>>().join(", ");
+        let mut lines = vec![];
+        if !tokens.premsg_pattern_i.is_empty() {
+            lines.push(format!("-> {}", list(tokens.premsg_pattern_i)));
+        }
+        if !tokens.premsg_pattern_r.is_empty() {
+            lines.push(format!("<- {}", list(tokens.premsg_pattern_r)));
+        }
+        if !lines.is_empty() {
+            lines.push("...".to_owned());
+        }
+        for (i, msg) in tokens.msg_patterns.iter().enumerate() {
+            lines.push(format!("{} {}", if i % 2 == 0 { "->" } else { "<-" }, list(msg)));
+        }
+        Ok(lines.join(" / "))
+    }
+
+    /// The 13 patterns of `NoiseMLKEM.md`, left-hand column, in the order the draft lists them.
+    const DRAFT_TABLE: &[(&str, &str)] = &[
+        ("Nmlkem", "<- s / ... / -> skem"),
+        ("NNmlkem", "-> e / <- ekem"),
+        ("NKmlkem", "<- s / ... / -> e, skem / <- ekem"),
+        ("NX1mlkem", "-> e / <- ekem, s / -> skem"),
+        ("X1Nmlkem", "-> e / <- ekem / -> s / <- skem"),
+        ("X1Kmlkem", "<- s / ... / -> e, skem / <- ekem / -> s / <- skem"),
+        ("X1X1mlkem", "-> e / <- ekem, s / -> skem, s / <- skem"),
+        ("KNmlkem", "-> s / ... / -> e / <- ekem, skem"),
+        ("KKnoss+mlkem", "-> s / <- s / ... / -> e, skem / <- ekem, skem"),
+        ("KX1mlkem", "-> s / ... / -> e / <- ekem, skem, s / -> skem"),
+        ("INmlkem", "-> e, s / <- ekem, skem"),
+        ("IKnoss+mlkem", "<- s / ... / -> e, skem, s / <- ekem, skem"),
+        ("IX1mlkem", "-> e, s / <- ekem, skem, s / -> skem"),
+    ];
+
+    #[test]
+    fn draft_table_follows_from_the_rules() {
+        for (name, expected) in DRAFT_TABLE {
+            assert_eq!(render(name).unwrap(), *expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn rules_admit_exactly_the_draft_patterns() {
+        let mut admitted = vec![];
+        for pattern in SUPPORTED_HANDSHAKE_PATTERNS {
+            for noss in ["", "noss+"] {
+                let name = format!("{}{noss}mlkem", pattern.as_str());
+                if render(&name).is_ok() {
+                    admitted.push(name);
+                }
+            }
+        }
+        let mut expected: Vec<String> = DRAFT_TABLE.iter().map(|(n, _)| (*n).to_owned()).collect();
+        admitted.sort();
+        expected.sort();
+        assert_eq!(admitted, expected);
+    }
+
+    #[test]
+    fn psk_in_first_message_gets_a_nonce() {
+        assert_eq!(render("NNpsk0+mlkem").unwrap(), "-> psk, r, e / <- ekem");
+        assert_eq!(render("NKpsk1+mlkem").unwrap(), "<- s / ... / -> e, skem, psk, r / <- ekem");
+        assert_eq!(render("Npsk0+mlkem").unwrap(), "<- s / ... / -> psk, r, skem");
+        assert_eq!(render("Npsk1+mlkem").unwrap(), "<- s / ... / -> skem, psk, r");
+        // Later messages get no nonce.
+        assert_eq!(render("NNpsk2+mlkem").unwrap(), "-> e / <- ekem, psk");
+        assert_eq!(
+            render("IKnoss+psk2+mlkem").unwrap(),
+            "<- s / ... / -> e, skem, s / <- ekem, skem, psk"
+        );
+        // Two psk tokens in the first message: the draft's rule read literally gives two nonces.
+        assert_eq!(render("NNpsk0+psk1+mlkem").unwrap(), "-> psk, r, e, psk, r / <- ekem");
+    }
+
+    #[test]
+    fn mlkem_must_be_the_last_modifier() {
+        for name in ["NNmlkem+psk0", "NNmlkem+psk2", "KKmlkem+noss"] {
+            assert_eq!(
+                render(name).unwrap_err(),
+                Error::Pattern(PatternProblem::MlkemModifierNotLast),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_patterns_are_rejected() {
+        for name in ["XXmlkem", "IKmlkem", "KKmlkem", "NXmlkem", "XNmlkem", "Kmlkem", "Xmlkem"] {
+            assert_eq!(
+                render(name).unwrap_err(),
+                Error::Pattern(PatternProblem::MlkemUnsupportedPattern),
+                "{name}"
+            );
+        }
+        for name in ["NNnoss+mlkem", "Knoss+mlkem", "Xnoss+mlkem", "XXnoss"] {
+            assert_eq!(
+                render(name).unwrap_err(),
+                Error::Pattern(PatternProblem::NossUnsupportedPattern),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_names() {
+        let p: NoiseParams = "Noise_NX1mlkem_MLKEM1024+448_ChaChaPoly_SHA512".parse().unwrap();
+        assert_eq!((p.dh, p.kem), (DHChoice::Curve448, Some(KemChoice::MlKem1024)));
+
+        let p: NoiseParams = "Noise_IKnoss+psk0+mlkem_MLKEM768_AESGCM_SHA256".parse().unwrap();
+        assert_eq!((p.dh, p.kem), (DHChoice::NoDh, Some(KemChoice::MlKem768)));
+
+        // The KEM comes first in an "mlkem" name, and a KEM is required.
+        assert!("Noise_NNmlkem_25519+MLKEM768_ChaChaPoly_SHA256".parse::<NoiseParams>().is_err());
+        assert!("Noise_NNmlkem_25519_ChaChaPoly_SHA256".parse::<NoiseParams>().is_err());
+        // An ML-KEM name without the modifier is not a protocol.
+        assert!("Noise_NN_MLKEM768_ChaChaPoly_SHA256".parse::<NoiseParams>().is_err());
+        assert!("Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256".parse::<NoiseParams>().is_err());
+        // The existing hfs names still parse.
+        let p: NoiseParams = "Noise_NNhfs_25519+Kyber1024_ChaChaPoly_SHA256".parse().unwrap();
+        assert_eq!((p.dh, p.kem), (DHChoice::Curve25519, Some(KemChoice::Kyber1024)));
     }
 }

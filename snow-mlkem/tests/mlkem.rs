@@ -1,0 +1,284 @@
+#![cfg(feature = "mlkem")]
+#![allow(clippy::std_instead_of_core)]
+#![allow(clippy::shadow_reuse, clippy::shadow_unrelated, clippy::missing_assert_message)]
+//! End-to-end tests of the experimental "mlkem" modifier (see `NoiseMLKEM.md`).
+
+use snow::{Builder, Error, HandshakeState, params::NoiseParams};
+
+/// The 13 patterns of the draft, with the number of handshake messages in each.
+const PATTERNS: &[(&str, usize)] = &[
+    ("N", 1),
+    ("NN", 2),
+    ("NK", 2),
+    ("NX1", 3),
+    ("X1N", 4),
+    ("X1K", 4),
+    ("X1X1", 4),
+    ("KN", 2),
+    ("KKnoss", 2),
+    ("KX1", 3),
+    ("IN", 2),
+    ("IKnoss", 2),
+    ("IX1", 3),
+];
+
+const KEMS: &[&str] = &["MLKEM768", "MLKEM1024", "MLKEM768+25519", "MLKEM1024+448"];
+
+/// Every protocol name the tests cover: each pattern alone and with one PSK at each placement.
+fn handshake_names() -> Vec<String> {
+    let mut names = vec![];
+    for (pattern, messages) in PATTERNS {
+        let joiner = if pattern.ends_with("noss") { "+" } else { "" };
+        names.push(format!("{pattern}{joiner}mlkem"));
+        for psk in 0..=*messages {
+            let psk_joiner = if pattern.ends_with("noss") { "+" } else { "" };
+            names.push(format!("{pattern}{psk_joiner}psk{psk}+mlkem"));
+        }
+    }
+    names
+}
+
+fn build_pair(params: &NoiseParams, psk: &[u8; 32]) -> (HandshakeState, HandshakeState) {
+    let init_static = Builder::new(params.clone()).generate_keypair().unwrap();
+    let resp_static = Builder::new(params.clone()).generate_keypair().unwrap();
+    let pattern = params.handshake.pattern;
+
+    let mut init = Builder::new(params.clone());
+    let mut resp = Builder::new(params.clone());
+    for modifier in &params.handshake.modifiers.list {
+        if let snow::params::HandshakeModifier::Psk(n) = *modifier {
+            init = init.psk(n, psk).unwrap();
+            resp = resp.psk(n, psk).unwrap();
+        }
+    }
+    if pattern.needs_local_static_key(true) {
+        init = init.local_private_key(&init_static.private).unwrap();
+    }
+    if pattern.needs_local_static_key(false) {
+        resp = resp.local_private_key(&resp_static.private).unwrap();
+    }
+    if pattern.need_known_remote_pubkey(true) {
+        init = init.remote_public_key(&resp_static.public).unwrap();
+    }
+    if pattern.need_known_remote_pubkey(false) {
+        resp = resp.remote_public_key(&init_static.public).unwrap();
+    }
+    (init.build_initiator().unwrap(), resp.build_responder().unwrap())
+}
+
+/// Run a whole handshake, returning the handshake messages.
+fn run_handshake(init: &mut HandshakeState, resp: &mut HandshakeState) -> Vec<Vec<u8>> {
+    let mut buf = vec![0_u8; 65535];
+    let mut out = vec![0_u8; 65535];
+    let mut messages = vec![];
+    let mut i = 0;
+    while !init.is_handshake_finished() {
+        let payload = format!("payload {i}");
+        let (send, recv) = if i % 2 == 0 { (&mut *init, &mut *resp) } else { (&mut *resp, &mut *init) };
+        let len = send.write_message(payload.as_bytes(), &mut buf).unwrap();
+        let out_len = recv.read_message(&buf[..len], &mut out).unwrap();
+        assert_eq!(&out[..out_len], payload.as_bytes());
+        messages.push(buf[..len].to_vec());
+        i += 1;
+    }
+    assert!(resp.is_handshake_finished());
+    messages
+}
+
+#[test]
+fn every_pattern_completes_with_every_kem() {
+    let psk = [0x5a_u8; 32];
+    let mut count = 0;
+    for handshake in handshake_names() {
+        for (i, kem) in KEMS.iter().enumerate() {
+            let symmetric = if i % 2 == 0 { "ChaChaPoly_SHA256" } else { "AESGCM_SHA512" };
+            let name = format!("Noise_{handshake}_{kem}_{symmetric}");
+            let params: NoiseParams = name.parse().unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let (mut init, mut resp) = build_pair(&params, &psk);
+            run_handshake(&mut init, &mut resp);
+            assert_eq!(init.get_handshake_hash(), resp.get_handshake_hash(), "{name}");
+
+            let oneway = params.handshake.pattern.is_oneway();
+            let mut init = init.into_transport_mode().unwrap();
+            let mut resp = resp.into_transport_mode().unwrap();
+            let (mut buf, mut out) = (vec![0_u8; 1024], vec![0_u8; 1024]);
+            let len = init.write_message(b"from the initiator", &mut buf).unwrap();
+            let out_len = resp.read_message(&buf[..len], &mut out).unwrap();
+            assert_eq!(&out[..out_len], b"from the initiator", "{name}");
+            if !oneway {
+                let len = resp.write_message(b"from the responder", &mut buf).unwrap();
+                let out_len = init.read_message(&buf[..len], &mut out).unwrap();
+                assert_eq!(&out[..out_len], b"from the responder", "{name}");
+            }
+            count += 1;
+        }
+    }
+    // 13 patterns, plus 47 single-PSK placements, times four KEMs.
+    assert_eq!(count, (13 + 47) * 4);
+}
+
+#[test]
+fn message_sizes_match_the_token_sizes() {
+    // ML-KEM-1024 with X448: public key and ciphertext are both 1568 + 56 bytes.
+    const KEY: usize = 1568 + 56;
+    const CT: usize = 1568 + 56;
+    const TAG: usize = 16;
+    const PAYLOAD: usize = 9; // "payload N"
+
+    let sizes = |handshake: &str| -> Vec<usize> {
+        let name = format!("Noise_{handshake}_MLKEM1024+448_AESGCM_SHA512");
+        let (mut init, mut resp) = build_pair(&name.parse().unwrap(), &[1_u8; 32]);
+        run_handshake(&mut init, &mut resp).iter().map(Vec::len).collect()
+    };
+
+    // -> e / <- ekem, s / -> skem
+    assert_eq!(
+        sizes("NX1mlkem"),
+        [KEY + PAYLOAD, CT + (KEY + TAG) + (PAYLOAD + TAG), (CT + TAG) + (PAYLOAD + TAG)]
+    );
+    // -> e / <- ekem, s / -> skem, s / <- skem
+    assert_eq!(
+        sizes("X1X1mlkem"),
+        [
+            KEY + PAYLOAD,
+            CT + (KEY + TAG) + (PAYLOAD + TAG),
+            (CT + TAG) + (KEY + TAG) + (PAYLOAD + TAG),
+            (CT + TAG) + (PAYLOAD + TAG)
+        ]
+    );
+    // <- s ... -> e, skem / <- ekem: the first skem has no key yet, so it is in clear.
+    assert_eq!(sizes("NKmlkem"), [KEY + CT + (PAYLOAD + TAG), CT + (PAYLOAD + TAG)]);
+    // <- s ... -> skem
+    assert_eq!(sizes("Nmlkem"), [CT + (PAYLOAD + TAG)]);
+    // -> psk, r, e, skem / <- ekem: the nonce is 16 bytes in clear, and the skem is encrypted.
+    assert_eq!(
+        sizes("NKpsk0+mlkem"),
+        [16 + KEY + (CT + TAG) + (PAYLOAD + TAG), CT + (PAYLOAD + TAG)]
+    );
+    // -> e / <- ekem, psk: no nonce after the first message.
+    assert_eq!(sizes("NNpsk2+mlkem"), [KEY + PAYLOAD, CT + (PAYLOAD + TAG)]);
+}
+
+#[test]
+fn remote_static_keys_are_reported() {
+    let params: NoiseParams = "Noise_X1X1mlkem_MLKEM768+25519_ChaChaPoly_SHA256".parse().unwrap();
+    let init_static = Builder::new(params.clone()).generate_keypair().unwrap();
+    let resp_static = Builder::new(params.clone()).generate_keypair().unwrap();
+    assert_eq!(init_static.public.len(), 1184 + 32);
+    assert_eq!(init_static.private.len(), 64 + 32);
+
+    let mut init = Builder::new(params.clone())
+        .local_private_key(&init_static.private)
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let mut resp = Builder::new(params)
+        .local_private_key(&resp_static.private)
+        .unwrap()
+        .build_responder()
+        .unwrap();
+    run_handshake(&mut init, &mut resp);
+    assert_eq!(init.get_remote_static().unwrap(), &resp_static.public[..]);
+    assert_eq!(resp.get_remote_static().unwrap(), &init_static.public[..]);
+
+    let init = init.into_transport_mode().unwrap();
+    assert_eq!(init.get_remote_static().unwrap(), &resp_static.public[..]);
+}
+
+#[test]
+fn tampered_messages_are_rejected() {
+    let params: NoiseParams = "Noise_NKmlkem_MLKEM768_ChaChaPoly_SHA256".parse().unwrap();
+    let (mut buf, mut out) = (vec![0_u8; 65535], vec![0_u8; 65535]);
+
+    // Flip one bit in each part of message 1 in turn: e, skem ciphertext, payload.
+    for offset in [0, 1184, 1184 + 1088, 1184 + 1088 + 20] {
+        let (mut init, mut resp) = build_pair(&params, &[0_u8; 32]);
+        let len = init.write_message(b"hello", &mut buf).unwrap();
+        buf[offset] ^= 1;
+        assert!(resp.read_message(&buf[..len], &mut out).is_err(), "offset {offset}");
+    }
+
+    // A tampered ekem ciphertext in message 2. ML-KEM decapsulation does not fail, so the error
+    // comes from the AEAD check on the payload.
+    let (mut init, mut resp) = build_pair(&params, &[0_u8; 32]);
+    let len = init.write_message(b"hello", &mut buf).unwrap();
+    resp.read_message(&buf[..len], &mut out).unwrap();
+    let len = resp.write_message(b"hello", &mut buf).unwrap();
+    buf[5] ^= 1;
+    assert_eq!(init.read_message(&buf[..len], &mut out).unwrap_err(), Error::Decrypt);
+}
+
+#[test]
+fn invalid_public_keys_are_rejected() {
+    let params: NoiseParams = "Noise_NKmlkem_MLKEM768_ChaChaPoly_SHA256".parse().unwrap();
+    let resp_static = Builder::new(params.clone()).generate_keypair().unwrap();
+
+    // A static key whose first coefficient is 0xFFF, which is not less than q = 3329.
+    let mut bad = resp_static.public.clone();
+    bad[0] = 0xFF;
+    bad[1] |= 0x0F;
+    assert!(Builder::new(params.clone()).remote_public_key(&bad).unwrap().build_initiator().is_err());
+    // The wrong length.
+    assert!(
+        Builder::new(params.clone())
+            .remote_public_key(&resp_static.public[1..])
+            .unwrap()
+            .build_initiator()
+            .is_err()
+    );
+
+    // An ephemeral key with an unreduced coefficient, received in message 1.
+    let mut init = Builder::new(params.clone())
+        .remote_public_key(&resp_static.public)
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let mut resp = Builder::new(params)
+        .local_private_key(&resp_static.private)
+        .unwrap()
+        .build_responder()
+        .unwrap();
+    let (mut buf, mut out) = (vec![0_u8; 65535], vec![0_u8; 65535]);
+    let len = init.write_message(b"", &mut buf).unwrap();
+    buf[0] = 0xFF;
+    buf[1] |= 0x0F;
+    assert_eq!(resp.read_message(&buf[..len], &mut out).unwrap_err(), Error::Kem);
+}
+
+#[test]
+fn low_order_dh_points_are_rejected_in_a_hybrid() {
+    // The all-zero X25519 public key forces an all-zero DH output.
+    let params: NoiseParams = "Noise_NNmlkem_MLKEM768+25519_ChaChaPoly_SHA256".parse().unwrap();
+    let (mut init, mut resp) = build_pair(&params, &[0_u8; 32]);
+    let (mut buf, mut out) = (vec![0_u8; 65535], vec![0_u8; 65535]);
+    let len = init.write_message(b"", &mut buf).unwrap();
+    for byte in &mut buf[1184..1184 + 32] {
+        *byte = 0;
+    }
+    resp.read_message(&buf[..len], &mut out).unwrap();
+    assert_eq!(resp.write_message(b"", &mut buf).unwrap_err(), Error::Dh);
+}
+
+#[test]
+fn the_nonce_changes_every_handshake() {
+    // With a PSK in the first message, two handshakes that share every key still differ in the
+    // 16-byte nonce, so the first encryption never repeats a key.
+    let params: NoiseParams = "Noise_NNpsk0+mlkem_MLKEM768_ChaChaPoly_SHA256".parse().unwrap();
+    let ephemeral = [7_u8; 64];
+    let psk = [9_u8; 32];
+    let first_message = || {
+        let mut init = Builder::new(params.clone())
+            .psk(0, &psk)
+            .unwrap()
+            .fixed_ephemeral_key_for_testing_only(&ephemeral)
+            .build_initiator()
+            .unwrap();
+        let mut buf = vec![0_u8; 65535];
+        let len = init.write_message(b"same payload", &mut buf).unwrap();
+        buf[..len].to_vec()
+    };
+    let (a, b) = (first_message(), first_message());
+    assert_ne!(a[..16], b[..16], "nonces");
+    assert_eq!(a[16..16 + 1184], b[16..16 + 1184], "fixed ephemeral keys");
+    assert_ne!(a[16 + 1184..], b[16 + 1184..], "encrypted payloads");
+}

@@ -90,7 +90,12 @@ impl CryptoResolver for DefaultResolver {
         match *choice {
             #[cfg(feature = "use-curve25519")]
             DHChoice::Curve25519 => Some(Box::<Dh25519>::default()),
+            #[cfg(feature = "mlkem")]
+            DHChoice::Curve448 => Some(Box::<super::mlkem::Dh448>::default()),
+            #[cfg(not(feature = "mlkem"))]
             DHChoice::Curve448 => None,
+            #[cfg(feature = "mlkem")]
+            DHChoice::NoDh => None,
             #[cfg(feature = "p256")]
             DHChoice::P256 => Some(Box::<P256>::default()),
         }
@@ -130,7 +135,18 @@ impl CryptoResolver for DefaultResolver {
     fn resolve_kem(&self, choice: &KemChoice) -> Option<Box<dyn Kem>> {
         match *choice {
             KemChoice::Kyber1024 => Some(Box::new(Kyber1024::default())),
+            #[cfg(feature = "mlkem")]
+            _ => None,
         }
+    }
+
+    #[cfg(feature = "mlkem")]
+    fn resolve_kem_key(
+        &self,
+        kem: &crate::params::KemChoice,
+        dh: &DHChoice,
+    ) -> Option<Box<dyn crate::types::KemKey>> {
+        super::mlkem::resolve_kem_key(self, *kem, *dh)
     }
 }
 

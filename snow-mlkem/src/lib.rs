@@ -167,6 +167,8 @@ mod cipherstate;
 mod constants;
 pub mod error;
 mod handshakestate;
+#[cfg(feature = "mlkem")]
+mod mlkem;
 mod stateless_transportstate;
 mod symmetricstate;
 mod transportstate;

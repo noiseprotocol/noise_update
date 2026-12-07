@@ -6,6 +6,9 @@ use alloc::boxed::Box;
 /// The default primitive resolver.
 #[cfg(feature = "default-resolver")]
 mod default;
+/// Key pairs for the experimental "mlkem" modifier.
+#[cfg(feature = "mlkem")]
+mod mlkem;
 /// A ring primitive resolver.
 #[cfg(feature = "ring-resolver")]
 mod ring;
@@ -14,6 +17,8 @@ mod ring;
 use crate::params::KemChoice;
 #[cfg(feature = "hfs")]
 use crate::types::Kem;
+#[cfg(feature = "mlkem")]
+use crate::types::KemKey;
 use crate::{
     params::{CipherChoice, DHChoice, HashChoice},
     types::{Cipher, Dh, Hash, Random},
@@ -44,6 +49,13 @@ pub trait CryptoResolver {
     /// Provide an implementation of the Kem trait for the given KemChoice or None if unavailable
     #[cfg(feature = "hfs")]
     fn resolve_kem(&self, _choice: &KemChoice) -> Option<Box<dyn Kem>> {
+        None
+    }
+
+    /// Provide a key pair object for the "mlkem" modifier, or None if unavailable. With a `dh`
+    /// other than `DHChoice::NoDh` this is the hybrid of the KEM followed by that DH function.
+    #[cfg(feature = "mlkem")]
+    fn resolve_kem_key(&self, _kem: &KemChoice, _dh: &DHChoice) -> Option<Box<dyn KemKey>> {
         None
     }
 }
@@ -84,5 +96,12 @@ impl CryptoResolver for FallbackResolver {
     #[cfg(feature = "hfs")]
     fn resolve_kem(&self, choice: &KemChoice) -> Option<Box<dyn Kem>> {
         self.preferred.resolve_kem(choice).or_else(|| self.fallback.resolve_kem(choice))
+    }
+
+    #[cfg(feature = "mlkem")]
+    fn resolve_kem_key(&self, kem: &KemChoice, dh: &DHChoice) -> Option<Box<dyn KemKey>> {
+        self.preferred
+            .resolve_kem_key(kem, dh)
+            .or_else(|| self.fallback.resolve_kem_key(kem, dh))
     }
 }
