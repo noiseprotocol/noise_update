@@ -10,7 +10,7 @@ The "mlkem" modifier does the following:
   - Replaces "ee" with "ekem"
   - Adds an "r" after any "psk" in the first message (for a 16-byte random nonce)
 
-A pattern with the "mlkem" modifier can also support PSKs, by adding PSK modifiers like "mlkem+psk2".  Not counting PSK patterns, these rules yield the 13 patterns below.
+The "mlkem" modifier can applied to patterns with PSKs, e.g. "IKpsk2+mlkem".  Not counting PSK patterns, these rules yield the 13 patterns below.
 
 MLKEM patterns require the "MLKEM768" or "MLKEM1024" public key algorithm to be specified, or they can be combined with a DH algorithm by adding it afterwards, e.g. "MLKEM768+448".  This combination yields hybrid public keys, ciphertexts, and shared secrets which are - in each case - just a concatenation of the fixed-length MLKEM component followed by the fixed-length DH component (for a DH "ciphertext" generate a fresh key pair and use the public key).
 
