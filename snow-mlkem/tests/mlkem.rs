@@ -155,8 +155,18 @@ fn message_sizes_match_the_token_sizes() {
         sizes("NKpsk0+mlkem"),
         [16 + KEY + (CT + TAG) + (PAYLOAD + TAG), CT + (PAYLOAD + TAG)]
     );
-    // -> e / <- ekem, psk: no nonce after the first message.
-    assert_eq!(sizes("NNpsk2+mlkem"), [KEY + PAYLOAD, CT + (PAYLOAD + TAG)]);
+    // -> e / <- ekem, psk, r: the responder's nonce, also in clear.
+    assert_eq!(sizes("NNpsk2+mlkem"), [KEY + PAYLOAD, CT + 16 + (PAYLOAD + TAG)]);
+    // -> e / <- ekem / -> s, psk, r / <- skem
+    assert_eq!(
+        sizes("X1Npsk3+mlkem"),
+        [
+            KEY + PAYLOAD,
+            CT + (PAYLOAD + TAG),
+            (KEY + TAG) + 16 + (PAYLOAD + TAG),
+            (CT + TAG) + (PAYLOAD + TAG)
+        ]
+    );
 }
 
 #[test]
@@ -281,4 +291,47 @@ fn the_nonce_changes_every_handshake() {
     assert_ne!(a[..16], b[..16], "nonces");
     assert_eq!(a[16..16 + 1184], b[16..16 + 1184], "fixed ephemeral keys");
     assert_ne!(a[16 + 1184..], b[16 + 1184..], "encrypted payloads");
+}
+
+#[test]
+fn a_later_psk_gets_a_fresh_nonce_too() {
+    // X1Npsk3: -> e / <- ekem / -> s, psk, r / <- skem. Two initiators with the same keys read
+    // the same second message, so they hold the same chaining key when they reach the psk. The
+    // nonce is all that keeps the key of the third message's payload from repeating.
+    let params: NoiseParams = "Noise_X1Npsk3+mlkem_MLKEM768_ChaChaPoly_SHA256".parse().unwrap();
+    let init_static = Builder::new(params.clone()).generate_keypair().unwrap();
+    let (ephemeral, psk) = ([7_u8; 64], [9_u8; 32]);
+    let initiator = || {
+        Builder::new(params.clone())
+            .psk(3, &psk)
+            .unwrap()
+            .local_private_key(&init_static.private)
+            .unwrap()
+            .fixed_ephemeral_key_for_testing_only(&ephemeral)
+            .build_initiator()
+            .unwrap()
+    };
+    let mut resp = Builder::new(params.clone()).psk(3, &psk).unwrap().build_responder().unwrap();
+    let (mut buf, mut out) = (vec![0_u8; 65535], vec![0_u8; 65535]);
+
+    let (mut a, mut b) = (initiator(), initiator());
+    let len = a.write_message(&[], &mut buf).unwrap();
+    let first = buf[..len].to_vec();
+    let len = b.write_message(&[], &mut buf).unwrap();
+    assert_eq!(first, buf[..len], "fixed ephemeral keys");
+    resp.read_message(&first, &mut out).unwrap();
+    let len = resp.write_message(&[], &mut buf).unwrap();
+    let second = buf[..len].to_vec();
+
+    let mut third_message = |init: &mut HandshakeState| {
+        init.read_message(&second, &mut out).unwrap();
+        let len = init.write_message(b"same payload", &mut buf).unwrap();
+        buf[..len].to_vec()
+    };
+    let (a, b) = (third_message(&mut a), third_message(&mut b));
+    // The static key is encrypted before the psk, under the same key both times.
+    let s_len = 1184 + 16;
+    assert_eq!(a[..s_len], b[..s_len], "encrypted static keys");
+    assert_ne!(a[s_len..s_len + 16], b[s_len..s_len + 16], "nonces");
+    assert_ne!(a[s_len + 16..], b[s_len + 16..], "encrypted payloads");
 }

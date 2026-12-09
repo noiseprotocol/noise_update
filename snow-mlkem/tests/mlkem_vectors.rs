@@ -8,7 +8,8 @@
 //!
 //! * `init_static`, `resp_static` and `init_ephemeral` are private keys in seed form: the 64-byte
 //!   ML-KEM seed `d || z`, followed by the DH private key for a hybrid.
-//! * `init_nonce` is the 16-byte `r` value, present when the first message has a `psk` token.
+//! * `init_nonces` and `resp_nonces` list the 16-byte `r` values that party sends, in order.
+//!   Each is present only when that party sends a message with a `psk` token.
 //! * `init_encaps_randomness` and `resp_encaps_randomness` list the randomness of each
 //!   encapsulation that party performs, in order: the 32-byte ML-KEM `m`, followed for a hybrid
 //!   by the private key of the fresh DH key pair.
@@ -292,6 +293,11 @@ fn hex_list(values: &VecDeque<Vec<u8>>) -> Value {
     values.iter().map(hex::encode).collect::<Vec<_>>().into()
 }
 
+/// The nonces a party sent, or nothing if it sent none.
+fn nonce_list(nonces: &VecDeque<Vec<u8>>) -> Option<Value> {
+    (!nonces.is_empty()).then(|| hex_list(nonces))
+}
+
 /// Make a new vector for `protocol_name`, choosing every input.
 fn generate(protocol_name: &str) -> Value {
     let params: NoiseParams = protocol_name.parse().unwrap();
@@ -339,7 +345,12 @@ fn generate(protocol_name: &str) -> Value {
     let outputs = run(&inputs, init, resp);
 
     let (init_draws, resp_draws) = (init_draws.lock().unwrap(), resp_draws.lock().unwrap());
-    assert!(init_draws.nonces.len() <= 1 && resp_draws.nonces.is_empty());
+    // One nonce for the one psk token, drawn by whoever sends that message.
+    assert_eq!(
+        init_draws.nonces.len() + resp_draws.nonces.len(),
+        usize::from(inputs.psk.is_some()),
+        "{protocol_name}"
+    );
 
     let mut vector = Map::new();
     let mut put = |key: &str, value: Option<Value>| {
@@ -354,12 +365,13 @@ fn generate(protocol_name: &str) -> Value {
     put("init_static", inputs.init_static.as_ref().map(hex));
     put("init_ephemeral", inputs.init_ephemeral.as_ref().map(hex));
     put("init_remote_static", inputs.init_remote_static.as_ref().map(hex));
-    put("init_nonce", init_draws.nonces.front().map(hex));
+    put("init_nonces", nonce_list(&init_draws.nonces));
     put("init_encaps_randomness", Some(hex_list(&init_draws.encapsulations)));
     put("resp_prologue", Some(hex(&inputs.prologue)));
     put("resp_psks", inputs.psk.as_ref().map(|psk| json!([hex::encode(psk)])));
     put("resp_static", inputs.resp_static.as_ref().map(hex));
     put("resp_remote_static", inputs.resp_remote_static.as_ref().map(hex));
+    put("resp_nonces", nonce_list(&resp_draws.nonces));
     put("resp_encaps_randomness", Some(hex_list(&resp_draws.encapsulations)));
     put("handshake_hash", Some(hex(&outputs.handshake_hash)));
     let messages: Vec<Value> = inputs
@@ -402,11 +414,11 @@ fn check(vector: &Value) {
         payloads: messages.iter().map(|message| unhex(&message["payload"])).collect(),
     };
     let init_draws = Arc::new(Mutex::new(Draws {
-        nonces: field("init_nonce").into_iter().collect(),
+        nonces: vector.get("init_nonces").map(unhex_list).unwrap_or_default(),
         encapsulations: unhex_list(&vector["init_encaps_randomness"]),
     }));
     let resp_draws = Arc::new(Mutex::new(Draws {
-        nonces: VecDeque::new(),
+        nonces: vector.get("resp_nonces").map(unhex_list).unwrap_or_default(),
         encapsulations: unhex_list(&vector["resp_encaps_randomness"]),
     }));
 

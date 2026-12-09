@@ -531,19 +531,23 @@ mod mlkem_tests {
     }
 
     #[test]
-    fn psk_in_first_message_gets_a_nonce() {
+    fn every_psk_gets_a_nonce() {
         assert_eq!(render("NNpsk0+mlkem").unwrap(), "-> psk, r, e / <- ekem");
         assert_eq!(render("NKpsk1+mlkem").unwrap(), "<- s / ... / -> e, skem, psk, r / <- ekem");
         assert_eq!(render("Npsk0+mlkem").unwrap(), "<- s / ... / -> psk, r, skem");
         assert_eq!(render("Npsk1+mlkem").unwrap(), "<- s / ... / -> skem, psk, r");
-        // Later messages get no nonce.
-        assert_eq!(render("NNpsk2+mlkem").unwrap(), "-> e / <- ekem, psk");
+        // Later messages too: the responder sends the nonce for psk2 and psk4, the initiator
+        // for psk3.
+        assert_eq!(render("NNpsk2+mlkem").unwrap(), "-> e / <- ekem, psk, r");
         assert_eq!(
             render("IKnoss+psk2+mlkem").unwrap(),
-            "<- s / ... / -> e, skem, s / <- ekem, skem, psk"
+            "<- s / ... / -> e, skem, s / <- ekem, skem, psk, r"
         );
-        // Two psk tokens in the first message: the draft's rule read literally gives two nonces.
+        assert_eq!(render("X1Npsk3+mlkem").unwrap(), "-> e / <- ekem / -> s, psk, r / <- skem");
+        assert_eq!(render("X1Npsk4+mlkem").unwrap(), "-> e / <- ekem / -> s / <- skem, psk, r");
+        // Several psk tokens: one nonce each, including two in the first message.
         assert_eq!(render("NNpsk0+psk1+mlkem").unwrap(), "-> psk, r, e, psk, r / <- ekem");
+        assert_eq!(render("NNpsk0+psk2+mlkem").unwrap(), "-> psk, r, e / <- ekem, psk, r");
     }
 
     #[test]

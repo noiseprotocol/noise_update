@@ -8,7 +8,7 @@ The "mlkem" modifier does the following:
   - Removes any "e" token not followed by "ee" in a later message
   - Replaces "es" and "se" with "skem"
   - Replaces "ee" with "ekem"
-  - Adds an "r" after any "psk" in the first message (for a 16-byte random nonce)
+  - Adds an "r" after any "psk" (for a 16-byte random nonce)
 
 The "mlkem" modifier can be applied to patterns with PSKs, e.g. "IKnoss+psk2+mlkem".  Not counting PSK patterns, these rules yield the 13 patterns below.
 

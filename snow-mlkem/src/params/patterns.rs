@@ -530,10 +530,10 @@ impl<'a> TryFrom<&'a HandshakeChoice> for HandshakeTokens {
 
         #[cfg(feature = "mlkem")]
         if handshake.is_mlkem() {
-            // A psk modifier after "mlkem" is not allowed. The rule "adds an r after any psk in
-            // the first message" only works if the psk tokens are already present when "mlkem"
-            // is applied: "NNmlkem+psk0" would produce a pattern with no "r", which reuses a
-            // PSK-derived key. Nothing else may follow "mlkem" either, so it is always last.
+            // A psk modifier after "mlkem" is not allowed. The rule "adds an r after any psk"
+            // only works if the psk tokens are already present when "mlkem" is applied:
+            // "NNmlkem+psk0" would produce a pattern with no "r", which reuses a PSK-derived
+            // key. Nothing else may follow "mlkem" either, so it is always last.
             if handshake.modifiers.list.last() != Some(&HandshakeModifier::Mlkem) {
                 return Err(PatternProblem::MlkemModifierNotLast.into());
             }
@@ -697,15 +697,16 @@ fn apply_mlkem_modifier(patterns: &mut Patterns) -> Result<(), Error> {
         }
     }
 
-    // "Adds an r after any psk in the first message".
+    // "Adds an r after any psk", in every message. The party that sends the psk token's
+    // message sends the nonce.
     //
     // TOTHINK: with two psk tokens in the first message (psk0+psk1) this sends two nonces. One
     // would be enough. The draft says "after any psk", which is implemented literally.
-    if let Some(first) = msgs.first_mut() {
+    for msg in msgs.iter_mut() {
         let mut i = 0;
-        while i < first.len() {
-            if matches!(first[i], Psk(_)) {
-                first.insert(i + 1, R);
+        while i < msg.len() {
+            if matches!(msg[i], Psk(_)) {
+                msg.insert(i + 1, R);
                 i += 1;
             }
             i += 1;

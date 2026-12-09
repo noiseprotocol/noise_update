@@ -85,14 +85,15 @@ def handshake_pattern(table, handshake):
             messages[0].insert(0, "psk")
         else:
             messages[n - 1].append("psk")
-    # NoiseMLKEM: an "r" after any "psk" in the first message.
-    first = []
-    for token in messages[0]:
-        first.append(token)
-        if token == "psk":
-            first.append("r")
-    messages[0] = first
-    return pre_i, pre_r, messages
+    # NoiseMLKEM: an "r" after any "psk".
+    with_nonces = []
+    for tokens in messages:
+        with_nonces.append([])
+        for token in tokens:
+            with_nonces[-1].append(token)
+            if token == "psk":
+                with_nonces[-1].append("r")
+    return pre_i, pre_r, with_nonces
 
 
 # ---------------------------------------------------------------------------------------------
@@ -249,14 +250,14 @@ class SymmetricState:
 
 class Party:
     def __init__(self, initiator, protocol_name, pattern, prologue, psk=None, static=None,
-                 ephemeral=None, remote_static=None, nonce=None, encaps_randomness=()):
+                 ephemeral=None, remote_static=None, nonces=(), encaps_randomness=()):
         _, _, kem_name, cipher_name, hash_name = protocol_name.split("_")
         self.kem = Kem(kem_name)
         self.initiator = initiator
         self.psk = psk
         self.s, self.e = static, ephemeral  # private keys
         self.rs, self.re = remote_static, None  # public keys
-        self.nonce = nonce
+        self.nonces = list(nonces)
         self.encaps_randomness = list(encaps_randomness)
 
         self.ss = SymmetricState(protocol_name, hash_name, Cipher(cipher_name))
@@ -288,9 +289,11 @@ class Party:
                 out += self.ss.encrypt_and_hash(ciphertext)
                 self.ss.mix_key(secret)
             elif token == "r":
-                out += self.nonce
-                self.ss.mix_hash(self.nonce)
-                self.ss.mix_key(self.nonce)
+                nonce = self.nonces.pop(0)
+                assert len(nonce) == 16
+                out += nonce
+                self.ss.mix_hash(nonce)
+                self.ss.mix_key(nonce)
             elif token == "psk":
                 self.ss.mix_key_and_hash(self.psk)
             else:
@@ -347,12 +350,13 @@ def check_vector(table, vector):
     assert vector.get("init_psks") == vector.get("resp_psks")
     psk = bytes.fromhex(vector["init_psks"][0]) if "init_psks" in vector else None
 
+    unhex_list = lambda key: [bytes.fromhex(value) for value in vector.get(key, [])]
     init = Party(True, name, pattern, get("init_prologue"), psk, get("init_static"),
-                 get("init_ephemeral"), get("init_remote_static"), get("init_nonce"),
-                 [bytes.fromhex(r) for r in vector["init_encaps_randomness"]])
+                 get("init_ephemeral"), get("init_remote_static"), unhex_list("init_nonces"),
+                 unhex_list("init_encaps_randomness"))
     resp = Party(False, name, pattern, get("resp_prologue"), psk, get("resp_static"), None,
-                 get("resp_remote_static"), None,
-                 [bytes.fromhex(r) for r in vector["resp_encaps_randomness"]])
+                 get("resp_remote_static"), unhex_list("resp_nonces"),
+                 unhex_list("resp_encaps_randomness"))
 
     messages = [(bytes.fromhex(m["payload"]), bytes.fromhex(m["ciphertext"]))
                 for m in vector["messages"]]
@@ -366,6 +370,7 @@ def check_vector(table, vector):
     assert init.finished() and resp.finished()
     assert init.ss.h == resp.ss.h == get("handshake_hash"), f"{name}: handshake hash differs"
     assert not init.encaps_randomness and not resp.encaps_randomness, f"{name}: unused randomness"
+    assert not init.nonces and not resp.nonces, f"{name}: unused nonces"
     # Static keys sent during the handshake arrived intact.
     for sender, receiver in ((init, resp), (resp, init)):
         if sender.s is not None and receiver.rs is not None:
