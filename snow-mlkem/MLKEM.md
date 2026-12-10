@@ -21,6 +21,8 @@ cargo test --features mlkem
 | `tests/mlkem_vectors.rs` | Generates the vectors and checks the library against them |
 | `tests/mlkem.rs` | Handshake tests: every pattern and PSK placement, message sizes, rejection cases |
 | `mlkem-reference/noise_mlkem.py` | Independent recomputation of the vectors in Python |
+| `tests/vectors/mlkem_edge.json` | 6 more vectors, at the edges of the DH encodings |
+| `mlkem-reference/edge_vectors.py` | Finds the inputs for those and writes them |
 | `src/mlkem.rs` | Handshake processing for `e`, `s`, `ekem`, `skem`, `r`, `psk` |
 | `src/resolvers/mlkem.rs` | ML-KEM (libcrux), the hybrid construction, X448, P-384, P-521 |
 | `src/params/patterns.rs` | The `mlkem` and `noss` modifiers as rewrites of the Noise patterns |
@@ -82,6 +84,28 @@ python3 mlkem-reference/noise_mlkem.py ../NoiseMLKEM.md tests/vectors/mlkem.json
 The two implementations share one reading of the open questions below, so their agreement shows
 that the vectors follow that reading, not that the reading is what the draft intends.
 
+### Edge cases
+
+Random inputs seldom give an x-coordinate that starts with zero bytes, or a scalar at an end
+of its range, and those are the values that fixed-length encodings get wrong.
+`tests/vectors/mlkem_edge.json` has six X1X1 vectors that do, in the same format with a
+`comment` added to each:
+
+* One each for `MLKEM768+P384`, `MLKEM1024+P521`, `MLKEM1024+448` and `MLKEM768+25519` with
+  high-order zero bytes in the DH part of every public key, of a ciphertext, and of two DH
+  outputs. A P-384 value has one or two such bytes and a P-521 value two or three, counting
+  the byte that holds its top bit.
+* One each for `MLKEM768+P384` and `MLKEM1024+P521` with the private scalars 1, 2, n - 2 and
+  n - 1.
+
+All use AESGCM and SHA512 with no PSK, so that every implementation below can run them. These
+go the other way from the main file: the Python script finds the inputs and computes the
+transcripts, and the library is the check.
+
+```text
+python3 mlkem-reference/edge_vectors.py ../NoiseMLKEM.md tests/vectors/mlkem_edge.json
+```
+
 ### Other implementations
 
 The library can check a vector file that another implementation wrote in this format:
@@ -102,6 +126,44 @@ identical.
   hybrids with X448, P-384 or P-521, only AESGCM with SHA512, and no PSKs. That leaves 14 of the
   vectors here that it can run. Its own 78 vectors, converted to this format, pass here and in
   the Go implementation.
+
+The six edge-case vectors were replayed the same day: all six here and in the Python script,
+the five without `25519` in the Go implementation and in noise-hybrid's three.
+
+### Invalid and unusual inputs
+
+Also on 2026-12-10, 221 handshakes with one bad or unusual value each were run in this
+library, the Python script, the Go implementation and noise-hybrid's three. The value was put
+in an `e` or a clear `s` in the first message, in the DH part of an `ekem` ciphertext, in a
+configured remote static key, or in a static private key. Every implementation that could run
+a case made the same decision:
+
+| Value | Decision |
+| --- | --- |
+| P-384 or P-521 x of p, all one bits, off the curve, or a valid x plus p | Refused |
+| P-521 x with any of its seven unused bits set | Refused |
+| P-384 or P-521 x of 0, which is on both curves | Accepted |
+| X448 or X25519 u of small order, reduced or not | Refused |
+| X448 or X25519 u of a valid point, not reduced | Accepted |
+| ML-KEM public key with a coefficient of q or more, in any position | Refused |
+| ML-KEM public key with a coefficient of q - 1 | Accepted |
+| ML-KEM public key whose matrix takes 576 bytes of SHAKE-128 output to sample | Accepted |
+| ML-KEM ciphertext with bytes replaced | Fails at the next AEAD check |
+| P-384 or P-521 private scalar of 0, n or more, or with unused bits set | Refused |
+| P-384 or P-521 private scalar of 1 or n - 1 | Accepted |
+
+They differ in when they refuse. The Go implementation refuses a bad public key when it reads
+or is configured with it. This library does that for the ML-KEM part only, and refuses a bad
+DH part at the encapsulation, which is the receiver's next message. noise-hybrid and the
+Python script refuse both parts at the encapsulation. None of this shows on the wire, because
+the party that refuses sends nothing more either way.
+
+The DH functions alone were also run on Project Wycheproof's ECDH vectors, taking the
+x-coordinate of each NIST point: 789 cases for P-384, 660 for P-521 and 498 for X448 in all
+six implementations, and 518 for X25519 in this library and the Python script. They agree on
+every case, and with the listed output wherever the vector is a valid one. The one difference
+is that outside a hybrid this library's `448` and `25519` return an all-zero output for a
+point of small order, as upstream snow's `25519` does. In a hybrid that is an error.
 
 ## Open questions
 

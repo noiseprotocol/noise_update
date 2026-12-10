@@ -161,7 +161,7 @@ class NistDh:
         x = self._private(private).public_key().public_numbers().x
         return x.to_bytes(self.length, "big")
 
-    def dh(self, private, public):
+    def _point(self, public):
         # Two points have this x-coordinate, one the negation of the other. Both give the same
         # output, so either root will do.
         assert len(public) == self.length
@@ -170,8 +170,10 @@ class NistDh:
         y_squared = (pow(x, 3, self.p) - 3 * x + self.b) % self.p
         y = pow(y_squared, (self.p + 1) // 4, self.p)
         assert y * y % self.p == y_squared, "no point on the curve has this x-coordinate"
-        point = ec.EllipticCurvePublicNumbers(x, y, self.curve).public_key()
-        return self._private(private).exchange(ec.ECDH(), point)
+        return ec.EllipticCurvePublicNumbers(x, y, self.curve).public_key()
+
+    def dh(self, private, public):
+        return self._private(private).exchange(ec.ECDH(), self._point(public))
 
 
 DH_FUNCTIONS = {

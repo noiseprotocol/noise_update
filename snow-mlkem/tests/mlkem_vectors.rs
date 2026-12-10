@@ -36,6 +36,8 @@ use snow::{
 };
 
 const VECTORS_PATH: &str = "tests/vectors/mlkem.json";
+/// Written by `mlkem-reference/edge_vectors.py`, not by this file.
+const EDGE_VECTORS_PATH: &str = "tests/vectors/mlkem_edge.json";
 
 /// The 13 patterns of the draft, with the number of handshake messages in each.
 const PATTERNS: &[(&str, usize)] = &[
@@ -526,12 +528,26 @@ fn other_vectors() {
     let Some(path) = std::env::var_os("SNOW_MLKEM_CHECK_VECTORS") else {
         return;
     };
-    let text = fs::read_to_string(&path).unwrap();
+    let count = check_file(&path);
+    println!("{}: {count} vectors checked", path.to_string_lossy());
+}
+
+/// Vectors whose DH keys and outputs sit at the edges of their encodings: high-order zero bytes
+/// in public keys and DH outputs, and the smallest and largest private scalars. The Python
+/// script found the inputs and computed the transcripts, so here the library is the check.
+#[test]
+fn edge_vectors() {
+    assert_eq!(check_file(EDGE_VECTORS_PATH), 6);
+}
+
+/// Check every vector in a file and return how many there were.
+fn check_file(path: impl AsRef<std::path::Path>) -> usize {
+    let text = fs::read_to_string(path).unwrap();
     let file: Value = serde_json::from_str(&text).unwrap();
     let vectors = file["vectors"].as_array().unwrap();
     assert!(!vectors.is_empty());
     for vector in vectors {
         check(vector);
     }
-    println!("{}: {} vectors checked", path.to_string_lossy(), vectors.len());
+    vectors.len()
 }
