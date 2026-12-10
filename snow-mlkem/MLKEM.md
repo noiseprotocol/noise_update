@@ -45,7 +45,9 @@ ML-KEM needs more inputs than DH, so three things differ:
 * `init_encaps_randomness` and `resp_encaps_randomness` list the randomness of each
   encapsulation that party performs, in order. Each is the 32-byte ML-KEM value `m`, followed for
   a hybrid by the private key of the fresh DH key pair.
-* `init_nonce` is the 16-byte `r`, present when the first message has a `psk` token.
+* `init_nonces` and `resp_nonces` list the 16-byte `r` values that party sends, in order. Each
+  is present only when that party sends a message with a `psk` token: the initiator for `psk0`,
+  `psk1` and `psk3`, the responder for `psk2` and `psk4`.
 
 There is no `resp_ephemeral`, because the responder never sends an `e` in these patterns.
 
@@ -83,9 +85,9 @@ Each of these is marked `TOTHINK` in the code where a decision had to be made.
 1. **`noss` is not defined.** The code removes every `ss` token and accepts the modifier only
    for interactive patterns that have one, which among Noise's patterns means KK and IK. `Knoss`
    and `Xnoss` are rejected. (`src/params/patterns.rs`)
-2. **Two PSKs in the first message.** `psk0+psk1` yields `psk, r, ..., psk, r`: two nonces where
-   one would do. The rule is implemented as written. No vector covers this case.
-   (`src/params/patterns.rs`)
+2. **Two PSKs in the first message.** `psk0+psk1` yields `psk, r, ..., psk, r`: two nonces in
+   one message, where one would do. The rule is implemented as written. No vector covers this
+   case, or any other with more than one PSK. (`src/params/patterns.rs`)
 3. **The DH name `P521`** in the draft's second example name is not defined by Noise. The code
    accepts the DH functions snow knows: `25519` and `448`, which the vectors cover, and `P256`
    with that feature, which is untested.
@@ -99,16 +101,16 @@ Each of these is marked `TOTHINK` in the code where a decision had to be made.
    failure. (`src/mlkem.rs`)
 6. **Key reuse rule for PSKs.** Noise section 9.3 forbids sending encrypted data after a `psk`
    unless the sender has sent an ephemeral public key. Under this modifier the responder never
-   sends one, so the rule needs restating in terms of `r` and `ekem`. Nothing is enforced here
-   beyond the `r` rule.
+   sends one. The party that sends a `psk` token's message now always sends an `r` with it; the
+   party that receives it sends no nonce of its own. The draft does not restate the rule in
+   these terms. Nothing is enforced here beyond the `r` rule.
 
-Three more things in the draft do not match what its own rules give:
+Two more things in the draft do not match what its own rules give, or are left unsaid:
 
-* The example `IKpsk2+mlkem` is rejected, because IK has an `ss`. `IKnoss+psk2+mlkem` works.
 * The example name `Noise_IKnoss+psk0+mlkem_MLKEM768+P521_AESGCM_SHA256` does not parse, because
   of `P521`.
 * The draft does not say that `r` is sent in clear. It has to be: with `psk0` the only key at
-  that point is the one `r` is there to randomize.
+  that point is the one `r` is there to randomize. The code sends every `r` in clear.
 
 These choices are not in the draft and only affect the vector format, not the wire format:
 private keys as seeds, and the layout of the encapsulation randomness.
@@ -119,6 +121,9 @@ private keys as seeds, and the layout of the encapsulation randomness.
   protocol and `NNmlkem+psk0` is not. Applied in that order the pattern would get no `r`, and
   its first message would be encrypted under a key that depends only on the PSK. The draft does
   not state this rule yet.
+* Every `psk` token is followed by an `r`, in whichever message it falls. `NNpsk2+mlkem` is
+  `-> e` / `<- ekem, psk, r`, and `X1Npsk3+mlkem` is `-> e` / `<- ekem` / `-> s, psk, r` /
+  `<- skem`.
 * `ekem` ciphertexts are always sent in clear. `skem` ciphertexts and `s` public keys go through
   `EncryptAndHash`, so they are encrypted once a key exists.
 * `e` is `MixHash` only, also in PSK handshakes. This differs from Noise section 9.2.
