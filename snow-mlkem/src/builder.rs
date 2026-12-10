@@ -182,7 +182,12 @@ impl<'builder> Builder<'builder> {
                 // An "mlkem" private key is the seed its key pair is derived from.
                 let mut kem = self.resolve_kem_key()?;
                 let mut private = vec![0_u8; kem.priv_len()];
-                rng.try_fill_bytes(&mut private)?;
+                loop {
+                    rng.try_fill_bytes(&mut private)?;
+                    if kem.privkey_from_random(&mut private) {
+                        break;
+                    }
+                }
                 kem.set(&private)?;
                 return Ok(Keypair { private, public: kem.pubkey().to_vec() });
             }

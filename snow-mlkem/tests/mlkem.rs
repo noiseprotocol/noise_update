@@ -3,7 +3,11 @@
 #![allow(clippy::shadow_reuse, clippy::shadow_unrelated, clippy::missing_assert_message)]
 //! End-to-end tests of the experimental "mlkem" modifier (see `NoiseMLKEM.md`).
 
-use snow::{Builder, Error, HandshakeState, params::NoiseParams};
+use snow::{
+    Builder, Error, HandshakeState,
+    params::{DHChoice, NoiseParams},
+    resolvers::{CryptoResolver, DefaultResolver},
+};
 
 /// The 13 patterns of the draft, with the number of handshake messages in each.
 const PATTERNS: &[(&str, usize)] = &[
@@ -22,7 +26,19 @@ const PATTERNS: &[(&str, usize)] = &[
     ("IX1", 3),
 ];
 
-const KEMS: &[&str] = &["MLKEM768", "MLKEM1024", "MLKEM768+25519", "MLKEM1024+448"];
+/// Both ML-KEM parameter sets, alone and with each DH function.
+const KEMS: &[&str] = &[
+    "MLKEM768",
+    "MLKEM1024",
+    "MLKEM768+25519",
+    "MLKEM1024+25519",
+    "MLKEM768+448",
+    "MLKEM1024+448",
+    "MLKEM768+P384",
+    "MLKEM1024+P384",
+    "MLKEM768+P521",
+    "MLKEM1024+P521",
+];
 
 /// Every protocol name the tests cover: each pattern alone and with one PSK at each placement.
 fn handshake_names() -> Vec<String> {
@@ -113,8 +129,8 @@ fn every_pattern_completes_with_every_kem() {
             count += 1;
         }
     }
-    // 13 patterns, plus 47 single-PSK placements, times four KEMs.
-    assert_eq!(count, (13 + 47) * 4);
+    // 13 patterns, plus 47 single-PSK placements, for every KEM choice.
+    assert_eq!(count, (13 + 47) * KEMS.len());
 }
 
 #[test]
@@ -334,4 +350,148 @@ fn a_later_psk_gets_a_fresh_nonce_too() {
     assert_eq!(a[..s_len], b[..s_len], "encrypted static keys");
     assert_ne!(a[s_len..s_len + 16], b[s_len..s_len + 16], "nonces");
     assert_ne!(a[s_len + 16..], b[s_len + 16..], "encrypted payloads");
+}
+
+/// `(name, field element length, an x-coordinate no point on the curve has)`
+const NIST_CURVES: &[(&str, usize, u8)] = &[("P384", 48, 4), ("P521", 66, 3)];
+
+#[test]
+fn nist_public_keys_are_an_x_coordinate() {
+    // RFC 5903 section 8 (the known answers RFC 6090 names for ECDH): private keys i and r,
+    // the x-coordinates of their public keys, and the x-coordinate of the shared point.
+    let known = [
+        (
+            DHChoice::P384,
+            "099f3c7034d4a2c699884d73a375a67f7624ef7c6b3c0f160647b67414dce655e35b538041e649ee3faef896783ab194",
+            "667842d7d180ac2cde6f74f37551f55755c7645c20ef73e31634fe72b4c55ee6de3ac808acb4bdb4c88732aee95f41aa",
+            "41cb0779b4bdb85d47846725fbec3c9430fab46cc8dc5060855cc9bda0aa2942e0308312916b8ed2960e4bd55a7448fc",
+            "e558dbef53eecde3d3fccfc1aea08a89a987475d12fd950d83cfa41732bc509d0d1ac43a0336def96fda41d0774a3571",
+            "11187331c279962d93d604243fd592cb9d0a926f422e47187521287e7156c5c4d603135569b9e9d09cf5d4a270f59746",
+        ),
+        (
+            DHChoice::P521,
+            "0037ade9319a89f4dabdb3ef411aaccca5123c61acab57b5393dce47608172a095aa85a30fe1c2952c6771d937ba9777f5957b2639bab072462f68c27a57382d4a52",
+            "0015417e84dbf28c0ad3c278713349dc7df153c897a1891bd98bab4357c9ecbee1e3bf42e00b8e380aeae57c2d107564941885942af5a7f4601723c4195d176ced3e",
+            "0145ba99a847af43793fdd0e872e7cdfa16be30fdc780f97bccc3f078380201e9c677d600b343757a3bdbf2a3163e4c2f869cca7458aa4a4effc311f5cb151685eb9",
+            "00d0b3975ac4b799f5bea16d5e13e9af971d5e9b984c9f39728b5e5739735a219b97c356436adc6e95bb0352f6be64a6c2912d4ef2d0433ced2b6171640012d9460f",
+            "01144c7d79ae6956bc8edb8e7c787c4521cb086fa64407f97894e5e6b2d79b04d1427e73ca4baa240a34786859810c06b3c715a3a8cc3151f2bee417996d19f3ddea",
+        ),
+    ];
+    for (choice, i, gix, r, grx, girx) in known {
+        let unhex = |s: &str| hex::decode(s).unwrap();
+        let mut initiator = DefaultResolver.resolve_dh(&choice).unwrap();
+        let mut responder = DefaultResolver.resolve_dh(&choice).unwrap();
+        initiator.set(&unhex(i));
+        responder.set(&unhex(r));
+        assert_eq!(initiator.pubkey(), unhex(gix), "{choice:?}");
+        assert_eq!(responder.pubkey(), unhex(grx), "{choice:?}");
+        assert_eq!(initiator.pub_len(), initiator.dh_len());
+
+        let mut out = vec![0_u8; initiator.dh_len()];
+        initiator.dh(responder.pubkey(), &mut out).unwrap();
+        assert_eq!(out, unhex(girx), "{choice:?}");
+        responder.dh(initiator.pubkey(), &mut out).unwrap();
+        assert_eq!(out, unhex(girx), "{choice:?}");
+    }
+
+    // In a hybrid the x-coordinate follows the ML-KEM value, in keys and in ciphertexts.
+    for &(curve, len, _) in NIST_CURVES {
+        let name = format!("Noise_NX1mlkem_MLKEM768+{curve}_AESGCM_SHA512");
+        let params: NoiseParams = name.parse().unwrap();
+        let keypair = Builder::new(params.clone()).generate_keypair().unwrap();
+        assert_eq!((keypair.public.len(), keypair.private.len()), (1184 + len, 64 + len));
+
+        let (mut init, mut resp) = build_pair(&params, &[0_u8; 32]);
+        let sizes: Vec<usize> =
+            run_handshake(&mut init, &mut resp).iter().map(Vec::len).collect();
+        let (key, ciphertext, payload, tag) = (1184 + len, 1088 + len, "payload 0".len(), 16);
+        assert_eq!(
+            sizes,
+            [
+                key + payload,
+                ciphertext + (key + tag) + (payload + tag),
+                (ciphertext + tag) + (payload + tag)
+            ],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn nist_public_keys_off_the_curve_are_rejected() {
+    for &(curve, len, off_curve) in NIST_CURVES {
+        let name = format!("Noise_NNmlkem_MLKEM768+{curve}_ChaChaPoly_SHA256");
+        let params: NoiseParams = name.parse().unwrap();
+        let mut not_on_curve = vec![0_u8; len];
+        not_on_curve[len - 1] = off_curve;
+        // All ones is not below the field prime.
+        for bad in [not_on_curve, vec![0xff_u8; len]] {
+            let (mut init, mut resp) = build_pair(&params, &[0_u8; 32]);
+            let (mut buf, mut out) = (vec![0_u8; 65535], vec![0_u8; 65535]);
+            let len = init.write_message(b"", &mut buf).unwrap();
+            buf[1184..1184 + bad.len()].copy_from_slice(&bad);
+            // The ML-KEM half is checked on receipt. The DH half fails at the encapsulation.
+            resp.read_message(&buf[..len], &mut out).unwrap();
+            assert_eq!(resp.write_message(b"", &mut buf).unwrap_err(), Error::Dh, "{name}");
+        }
+    }
+}
+
+#[test]
+fn nist_private_keys_out_of_range_are_rejected() {
+    for &(curve, len, _) in NIST_CURVES {
+        let name = format!("Noise_KNmlkem_MLKEM768+{curve}_ChaChaPoly_SHA256");
+        let params: NoiseParams = name.parse().unwrap();
+        let keypair = Builder::new(params.clone()).generate_keypair().unwrap();
+        let build = |private: &[u8]| {
+            Builder::new(params.clone()).local_private_key(private).unwrap().build_initiator()
+        };
+        assert!(build(&keypair.private).is_ok(), "{name}");
+
+        // Zero, and all ones, which is not below the group order.
+        for byte in [0x00_u8, 0xff] {
+            let mut private = keypair.private.clone();
+            private[64..].fill(byte);
+            assert!(build(&private).is_err(), "{name}");
+        }
+        assert_eq!(keypair.private.len(), 64 + len);
+    }
+
+    // A P-521 scalar has seven unused bits at the top. Generated keys leave them clear.
+    let params: NoiseParams = "Noise_NNmlkem_MLKEM768+P521_ChaChaPoly_SHA256".parse().unwrap();
+    for _ in 0..32 {
+        let keypair = Builder::new(params.clone()).generate_keypair().unwrap();
+        assert!(keypair.private[64] <= 1);
+    }
+}
+
+#[test]
+fn nist_curves_work_as_a_plain_dh_function() {
+    for &(curve, len, _) in NIST_CURVES {
+        let name = format!("Noise_XX_{curve}_AESGCM_SHA512");
+        let params: NoiseParams = name.parse().unwrap();
+        let init_static = Builder::new(params.clone()).generate_keypair().unwrap();
+        let resp_static = Builder::new(params.clone()).generate_keypair().unwrap();
+        assert_eq!((init_static.public.len(), init_static.private.len()), (len, len));
+
+        let mut init = Builder::new(params.clone())
+            .local_private_key(&init_static.private)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut resp = Builder::new(params)
+            .local_private_key(&resp_static.private)
+            .unwrap()
+            .build_responder()
+            .unwrap();
+        let sizes: Vec<usize> =
+            run_handshake(&mut init, &mut resp).iter().map(Vec::len).collect();
+        let (payload, tag) = ("payload 0".len(), 16);
+        assert_eq!(
+            sizes,
+            [len + payload, len + (len + tag) + (payload + tag), (len + tag) + (payload + tag)]
+        );
+        assert_eq!(init.get_remote_static().unwrap(), resp_static.public.as_slice(), "{name}");
+        assert_eq!(resp.get_remote_static().unwrap(), init_static.public.as_slice(), "{name}");
+    }
 }

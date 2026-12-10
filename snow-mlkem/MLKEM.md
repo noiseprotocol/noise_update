@@ -17,12 +17,12 @@ cargo test --features mlkem
 
 | Path | Contents |
 | --- | --- |
-| `tests/vectors/mlkem.json` | 146 test vectors |
+| `tests/vectors/mlkem.json` | 600 test vectors |
 | `tests/mlkem_vectors.rs` | Generates the vectors and checks the library against them |
 | `tests/mlkem.rs` | Handshake tests: every pattern and PSK placement, message sizes, rejection cases |
 | `mlkem-reference/noise_mlkem.py` | Independent recomputation of the vectors in Python |
 | `src/mlkem.rs` | Handshake processing for `e`, `s`, `ekem`, `skem`, `r`, `psk` |
-| `src/resolvers/mlkem.rs` | ML-KEM-768 and ML-KEM-1024 (libcrux), the hybrid construction, X448 |
+| `src/resolvers/mlkem.rs` | ML-KEM (libcrux), the hybrid construction, X448, P-384, P-521 |
 | `src/params/patterns.rs` | The `mlkem` and `noss` modifiers as rewrites of the Noise patterns |
 | `src/params/mod.rs` | Protocol names such as `Noise_NX1mlkem_MLKEM1024+448_ChaChaPoly_SHA512` |
 
@@ -41,7 +41,8 @@ are hex. The last two messages of each vector are transport messages.
 ML-KEM needs more inputs than DH, so three things differ:
 
 * Private keys (`init_static`, `resp_static`, `init_ephemeral`) are in seed form: the 64-byte
-  ML-KEM seed `d || z` of FIPS 203, followed by the DH private key for a hybrid.
+  ML-KEM seed `d || z` of FIPS 203, followed by the DH private key for a hybrid. For P-384 and
+  P-521 that is a big-endian scalar of 48 or 66 bytes.
 * `init_encaps_randomness` and `resp_encaps_randomness` list the randomness of each
   encapsulation that party performs, in order. Each is the 32-byte ML-KEM value `m`, followed for
   a hybrid by the private key of the fresh DH key pair.
@@ -51,10 +52,13 @@ ML-KEM needs more inputs than DH, so three things differ:
 
 There is no `resp_ephemeral`, because the responder never sends an `e` in these patterns.
 
-The vectors cover all 13 patterns with each of `MLKEM768`, `MLKEM1024`, `MLKEM768+25519` and
-`MLKEM1024+448` (52 vectors), and all 47 placements of a single PSK with one ML-KEM-only and one
-hybrid choice each (94 vectors). Ciphers and hashes rotate through ChaChaPoly, AESGCM, SHA256,
-SHA512, BLAKE2s and BLAKE2b.
+The vectors cover all 13 patterns and all 47 placements of a single PSK, with each of ten KEM
+choices: `MLKEM768` and `MLKEM1024`, alone and followed by `25519`, `448`, `P384` or `P521`.
+That is 60 vectors for each choice and 600 in all, in a file of about 9.5 MB. Ciphers and hashes
+rotate through ChaChaPoly, AESGCM, SHA256, SHA512, BLAKE2s and BLAKE2b.
+
+The first 146 vectors are the ones the file had before P-384 and P-521 were added, unchanged
+and in the same order. A vector's inputs depend only on its protocol name.
 
 To write the file again after changing the draft or the code:
 
@@ -78,6 +82,27 @@ python3 mlkem-reference/noise_mlkem.py ../NoiseMLKEM.md tests/vectors/mlkem.json
 The two implementations share one reading of the open questions below, so their agreement shows
 that the vectors follow that reading, not that the reading is what the draft intends.
 
+### Other implementations
+
+The library can check a vector file that another implementation wrote in this format:
+
+```text
+SNOW_MLKEM_CHECK_VECTORS=/path/to/vectors.json cargo test --features mlkem --test mlkem_vectors
+```
+
+On 2026-12-10 the vectors here were replayed with two other implementations, and theirs with
+this one and with the Python script. Every vector an implementation could run came out
+identical.
+
+* [flynn/noise pull request 66](https://github.com/flynn/noise/pull/66) (Go, commit `3e5802d`)
+  has ML-KEM alone and with P-384 or P-521, and takes X448 from a test-only module. It replayed
+  480 of the 600 vectors here, all but the `25519` hybrids. Its own 360 vectors, which are in
+  this format, pass here.
+* [noise-hybrid](https://github.com/moxie0/noise-hybrid) 0.3.0 (Java, TypeScript, Rust) has
+  hybrids with X448, P-384 or P-521, only AESGCM with SHA512, and no PSKs. That leaves 14 of the
+  vectors here that it can run. Its own 78 vectors, converted to this format, pass here and in
+  the Go implementation.
+
 ## Open questions
 
 Each of these is marked `TOTHINK` in the code where a decision had to be made.
@@ -88,13 +113,20 @@ Each of these is marked `TOTHINK` in the code where a decision had to be made.
 2. **Two PSKs in the first message.** `psk0+psk1` yields `psk, r, ..., psk, r`: two nonces in
    one message, where one would do. The rule is implemented as written. No vector covers this
    case, or any other with more than one PSK. (`src/params/patterns.rs`)
-3. **The DH name `P521`** in the draft's second example name is not defined by Noise. The code
-   accepts the DH functions snow knows: `25519` and `448`, which the vectors cover, and `P256`
-   with that feature, which is untested.
-   (`src/params/mod.rs`)
-4. **All-zero DH output in a hybrid.** A peer can force the DH half of a hybrid secret to zero
-   with a low-order public key. The ML-KEM half still randomizes the secret, but implementations
-   must agree on whether to continue. The code aborts. (`src/resolvers/mlkem.rs`)
+3. **The DH names `P384` and `P521`.** The draft uses `P521` in its second example name, but
+   neither Noise nor the draft defines it. The code follows flynn/noise and noise-hybrid: a
+   public key is the x-coordinate of its point alone, big-endian, 48 bytes for P-384 and 66 for
+   P-521 (the compact representation of RFC 6090), with no prefix byte and no y-coordinate. A
+   private key is a big-endian scalar of the same length, and the DH output is the x-coordinate
+   of the shared point. A receiver uses either of the two points with that x-coordinate, since
+   both give the same output. `P256` is still snow's own, with 65-byte uncompressed public keys,
+   and is untested with this modifier. (`src/resolvers/mlkem.rs`, `src/params/mod.rs`)
+4. **Bad DH public keys in a hybrid.** With `25519` or `448` a peer can force the DH half of a
+   hybrid secret to zero with a low-order public key. The ML-KEM half still randomizes the
+   secret, but implementations must agree on whether to continue. The code aborts. With `P384`
+   or `P521` the DH fails if the public key is not below the field prime, or if no point on the
+   curve has it as an x-coordinate. In both cases the failure comes at the encapsulation or
+   decapsulation, not when the key is received. (`src/resolvers/mlkem.rs`)
 5. **Public key validation.** The draft does not say when a received ML-KEM public key is
    checked or what happens when the check fails. The code applies the FIPS 203 section 7.2
    modulus check when a key is received, and when one is configured, and aborts the handshake on
@@ -105,12 +137,9 @@ Each of these is marked `TOTHINK` in the code where a decision had to be made.
    party that receives it sends no nonce of its own. The draft does not restate the rule in
    these terms. Nothing is enforced here beyond the `r` rule.
 
-Two more things in the draft do not match what its own rules give, or are left unsaid:
-
-* The example name `Noise_IKnoss+psk0+mlkem_MLKEM768+P521_AESGCM_SHA256` does not parse, because
-  of `P521`.
-* The draft does not say that `r` is sent in clear. It has to be: with `psk0` the only key at
-  that point is the one `r` is there to randomize. The code sends every `r` in clear.
+One more thing is left unsaid in the draft. It does not say that `r` is sent in clear. It has
+to be: with `psk0` the only key at that point is the one `r` is there to randomize. The code
+sends every `r` in clear.
 
 These choices are not in the draft and only affect the vector format, not the wire format:
 private keys as seeds, and the layout of the encapsulation randomness.
@@ -133,4 +162,9 @@ private keys as seeds, and the layout of the encapsulation randomness.
 * A pre-message `s` is one `MixHash` of the whole public key.
 * ML-KEM decapsulation does not fail on a tampered ciphertext. It returns a different secret, and
   the handshake fails at the next AEAD check.
-* The default resolver gains X448, through the `x448` crate, only when `mlkem` is enabled.
+* The default resolver gains X448, P-384 and P-521, through the `x448`, `p384` and `p521`
+  crates, only when `mlkem` is enabled. All three also work as the DH function of an ordinary
+  Noise protocol, for example `Noise_XX_P384_AESGCM_SHA512`.
+* A P-384 or P-521 private key that is zero or not below the group order is rejected. When the
+  library draws one, it clears the seven unused bits at the top of a P-521 scalar and draws
+  again in the unlikely case that the result is out of range.

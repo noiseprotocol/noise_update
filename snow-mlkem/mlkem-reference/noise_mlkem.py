@@ -20,7 +20,7 @@ import json
 import re
 import sys
 
-from cryptography.hazmat.primitives.asymmetric import x448, x25519
+from cryptography.hazmat.primitives.asymmetric import ec, x448, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 from kyber_py.ml_kem import ML_KEM_768, ML_KEM_1024
 
@@ -129,9 +129,63 @@ class Cipher:
         return aead.decrypt(nonce, ciphertext, ad)
 
 
+class MontgomeryDh:
+    """X25519 or X448 (RFC 7748). Keys and outputs are all `length` bytes."""
+
+    def __init__(self, length, private_type, public_type):
+        self.length, self.private_type, self.public_type = length, private_type, public_type
+
+    def public(self, private):
+        return self.private_type.from_private_bytes(private).public_key().public_bytes_raw()
+
+    def dh(self, private, public):
+        return self.private_type.from_private_bytes(private).exchange(
+            self.public_type.from_public_bytes(public))
+
+
+class NistDh:
+    """ECDH on a NIST prime curve. A private key is a big-endian scalar. A public key is the
+    x-coordinate of its point alone, big-endian (the compact representation of RFC 6090), and
+    so is the output. All three are `length` bytes."""
+
+    def __init__(self, curve, p, b):
+        self.curve, self.p, self.b = curve, p, b
+        self.length = (p.bit_length() + 7) // 8
+        assert p % 4 == 3  # so that a square root is one exponentiation
+
+    def _private(self, private):
+        assert len(private) == self.length
+        return ec.derive_private_key(int.from_bytes(private, "big"), self.curve)
+
+    def public(self, private):
+        x = self._private(private).public_key().public_numbers().x
+        return x.to_bytes(self.length, "big")
+
+    def dh(self, private, public):
+        # Two points have this x-coordinate, one the negation of the other. Both give the same
+        # output, so either root will do.
+        assert len(public) == self.length
+        x = int.from_bytes(public, "big")
+        assert x < self.p, "x-coordinate is not below the field prime"
+        y_squared = (pow(x, 3, self.p) - 3 * x + self.b) % self.p
+        y = pow(y_squared, (self.p + 1) // 4, self.p)
+        assert y * y % self.p == y_squared, "no point on the curve has this x-coordinate"
+        point = ec.EllipticCurvePublicNumbers(x, y, self.curve).public_key()
+        return self._private(private).exchange(ec.ECDH(), point)
+
+
 DH_FUNCTIONS = {
-    "25519": (32, x25519.X25519PrivateKey, x25519.X25519PublicKey),
-    "448": (56, x448.X448PrivateKey, x448.X448PublicKey),
+    "25519": MontgomeryDh(32, x25519.X25519PrivateKey, x25519.X25519PublicKey),
+    "448": MontgomeryDh(56, x448.X448PrivateKey, x448.X448PublicKey),
+    # The curve equation is y^2 = x^3 - 3x + b over the field of p elements (FIPS 186-4, D.1.2).
+    "P384": NistDh(
+        ec.SECP384R1(), 2**384 - 2**128 - 2**96 + 2**32 - 1,
+        int("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875a"
+            "c656398d8a2ed19d2a85c8edd3ec2aef", 16)),
+    "P521": NistDh(
+        ec.SECP521R1(), 2**521 - 1,
+        int("0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e1"
+            "56193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00", 16)),
 }
 
 
@@ -145,23 +199,14 @@ class Kem:
         self.dh = DH_FUNCTIONS[dh_name] if dh_name else None
         self.mlkem_pub_len = {"MLKEM768": 1184, "MLKEM1024": 1568}[kem_name]
         self.mlkem_ct_len = {"MLKEM768": 1088, "MLKEM1024": 1568}[kem_name]
-        dh_len = self.dh[0] if self.dh else 0
+        dh_len = self.dh.length if self.dh else 0
         self.pub_len = self.mlkem_pub_len + dh_len
         self.ct_len = self.mlkem_ct_len + dh_len
-
-    def _dh(self, private, public):
-        _, private_type, public_type = self.dh
-        return private_type.from_private_bytes(private).exchange(
-            public_type.from_public_bytes(public))
-
-    def _dh_public(self, private):
-        _, private_type, _ = self.dh
-        return private_type.from_private_bytes(private).public_key().public_bytes_raw()
 
     def public_key(self, private):
         """A private key is the ML-KEM seed d || z, then the DH private key."""
         ek, _ = self.mlkem.key_derive(private[:64])
-        return ek + (self._dh_public(private[64:]) if self.dh else b"")
+        return ek + (self.dh.public(private[64:]) if self.dh else b"")
 
     def encapsulate(self, public, randomness):
         """Randomness is the ML-KEM value m, then the private key of a fresh DH key pair.
@@ -169,15 +214,15 @@ class Kem:
         secret, ciphertext = self.mlkem._encaps_internal(public[:self.mlkem_pub_len],
                                                          randomness[:32])
         if self.dh:
-            ciphertext += self._dh_public(randomness[32:])
-            secret += self._dh(randomness[32:], public[self.mlkem_pub_len:])
+            ciphertext += self.dh.public(randomness[32:])
+            secret += self.dh.dh(randomness[32:], public[self.mlkem_pub_len:])
         return ciphertext, secret
 
     def decapsulate(self, private, ciphertext):
         _, dk = self.mlkem.key_derive(private[:64])
         secret = self.mlkem.decaps(dk, ciphertext[:self.mlkem_ct_len])
         if self.dh:
-            secret += self._dh(private[64:], ciphertext[self.mlkem_ct_len:])
+            secret += self.dh.dh(private[64:], ciphertext[self.mlkem_ct_len:])
         return secret
 
 

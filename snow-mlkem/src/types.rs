@@ -50,6 +50,16 @@ pub trait Dh: Send + Sync {
     fn dh_len(&self) -> usize {
         self.pub_len()
     }
+
+    /// Turn `priv_len()` random bytes into a private key, in place.
+    ///
+    /// Returns `false` if the bytes cannot be used, in which case the caller draws again. A
+    /// valid private key comes back unchanged, so this also tells whether a given private key
+    /// is valid. The default accepts any bytes as they are, which is right for 25519 and 448.
+    #[cfg(feature = "mlkem")]
+    fn privkey_from_random(&self, _bytes: &mut [u8]) -> bool {
+        true
+    }
 }
 
 /// Cipher operations
@@ -253,6 +263,23 @@ pub trait KemKey: Send + Sync {
 
     /// Get the private key.
     fn privkey(&self) -> &[u8];
+
+    /// Turn `priv_len()` random bytes into a private key, in place.
+    ///
+    /// Returns `false` if the bytes cannot be used, in which case the caller draws again. A
+    /// valid private key comes back unchanged.
+    fn privkey_from_random(&self, _bytes: &mut [u8]) -> bool {
+        true
+    }
+
+    /// Turn `encaps_randomness_len()` random bytes into the randomness of one encapsulation, in
+    /// place.
+    ///
+    /// Returns `false` if the bytes cannot be used, in which case the caller draws again.
+    /// Usable randomness comes back unchanged.
+    fn encaps_randomness_from_random(&self, _bytes: &mut [u8]) -> bool {
+        true
+    }
 
     /// Check a public key received from a peer.
     ///

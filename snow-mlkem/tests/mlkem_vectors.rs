@@ -54,35 +54,67 @@ const PATTERNS: &[(&str, usize)] = &[
     ("IX1", 3),
 ];
 
-const KEMS: &[&str] = &["MLKEM768", "MLKEM1024", "MLKEM768+25519", "MLKEM1024+448"];
+/// Both ML-KEM parameter sets, alone and with each DH function. The first four are the ones the
+/// vector file started with.
+const KEMS: &[&str] = &[
+    "MLKEM768",
+    "MLKEM1024",
+    "MLKEM768+25519",
+    "MLKEM1024+448",
+    "MLKEM1024+25519",
+    "MLKEM768+448",
+    "MLKEM768+P384",
+    "MLKEM1024+P384",
+    "MLKEM768+P521",
+    "MLKEM1024+P521",
+];
 const CIPHERS: &[&str] = &["ChaChaPoly", "AESGCM"];
 const HASHES: &[&str] = &["SHA256", "SHA512", "BLAKE2s", "BLAKE2b"];
 const NONCE_LEN: usize = 16;
 
-/// The protocol names with vectors: every pattern with every KEM choice, and every single-PSK
-/// placement with one ML-KEM-only choice and one hybrid. Ciphers and hashes rotate.
+/// The protocol names with vectors: every pattern and every single-PSK placement, with every KEM
+/// choice. Ciphers and hashes rotate.
+///
+/// The first 146 names are the ones the file had before P-384 and P-521 were added, in the same
+/// order: every pattern with the first four KEM choices, and every PSK placement with one
+/// ML-KEM-only choice and one hybrid. A vector's inputs depend only on its name, so those
+/// vectors stay as they were. The rest follow, one KEM choice at a time.
 fn protocol_names() -> Vec<String> {
     let mut names = vec![];
+    let mut covered = vec![];
     let mut n = 0;
-    let mut name = |handshake: &str, kem: &str| {
+    let mut add = |handshake: &str, kem: &'static str| {
+        if covered.contains(&(handshake.to_owned(), kem)) {
+            return;
+        }
         let (cipher, hash) = (CIPHERS[n % CIPHERS.len()], HASHES[(n / 2) % HASHES.len()]);
         n += 1;
-        format!("Noise_{handshake}_{kem}_{cipher}_{hash}")
+        names.push(format!("Noise_{handshake}_{kem}_{cipher}_{hash}"));
+        covered.push((handshake.to_owned(), kem));
     };
-    for (pattern, _) in PATTERNS {
-        let joiner = if pattern.ends_with("noss") { "+" } else { "" };
-        for kem in KEMS {
-            names.push(name(&format!("{pattern}{joiner}mlkem"), kem));
-        }
-    }
-    let mut psk_count = 0;
+
+    let mut handshakes = vec![];
+    let mut psk_handshakes = vec![];
     for (pattern, messages) in PATTERNS {
         let joiner = if pattern.ends_with("noss") { "+" } else { "" };
+        handshakes.push(format!("{pattern}{joiner}mlkem"));
         for psk in 0..=*messages {
-            let handshake = format!("{pattern}{joiner}psk{psk}+mlkem");
-            names.push(name(&handshake, KEMS[psk_count % 2]));
-            names.push(name(&handshake, KEMS[2 + psk_count % 2]));
-            psk_count += 1;
+            psk_handshakes.push(format!("{pattern}{joiner}psk{psk}+mlkem"));
+        }
+    }
+
+    for handshake in &handshakes {
+        for kem in &KEMS[..4] {
+            add(handshake, kem);
+        }
+    }
+    for (i, handshake) in psk_handshakes.iter().enumerate() {
+        add(handshake, KEMS[i % 2]);
+        add(handshake, KEMS[2 + i % 2]);
+    }
+    for kem in KEMS {
+        for handshake in handshakes.iter().chain(&psk_handshakes) {
+            add(handshake, kem);
         }
     }
     names
@@ -127,10 +159,19 @@ struct Draws {
 }
 
 enum RngMode {
-    /// Produce fresh values and record them.
-    Record(InputBytes),
+    /// Produce fresh values and record them. With P-521 the library clears the seven unused
+    /// bits at the top of a scalar it draws, so the same is done here to the scalar that ends
+    /// a hybrid's randomness: what is recorded is then what the library used.
+    Record(InputBytes, Option<ScalarShape>),
     /// Hand back recorded values. A nonce is the only draw of 16 bytes.
     Replay,
+}
+
+/// The length of a DH scalar and the bits of its first byte that may be set.
+type ScalarShape = (usize, u8);
+
+fn scalar_shape(params: &NoiseParams) -> Option<ScalarShape> {
+    (params.dh == DHChoice::P521).then_some((66, 0x01))
 }
 
 struct ScriptedRng {
@@ -143,8 +184,14 @@ impl Random for ScriptedRng {
         let mut draws = self.draws.lock().unwrap();
         let is_nonce = dest.len() == NONCE_LEN;
         match &mut self.mode {
-            RngMode::Record(input) => {
+            RngMode::Record(input, scalar) => {
                 input.fill(dest);
+                if let Some((len, mask)) = *scalar
+                    && dest.len() > len
+                {
+                    let first = dest.len() - len;
+                    dest[first] &= mask;
+                }
                 let queue = if is_nonce { &mut draws.nonces } else { &mut draws.encapsulations };
                 queue.push_back(dest.to_vec());
             },
@@ -164,13 +211,14 @@ impl Random for ScriptedRng {
 /// The default resolver with a scripted random number generator.
 struct ScriptedResolver {
     record_label: Option<String>,
+    scalar: Option<ScalarShape>,
     draws: Arc<Mutex<Draws>>,
 }
 
 impl CryptoResolver for ScriptedResolver {
     fn resolve_rng(&self) -> Option<Box<dyn Random>> {
         let mode = match &self.record_label {
-            Some(label) => RngMode::Record(InputBytes::new(label)),
+            Some(label) => RngMode::Record(InputBytes::new(label), self.scalar),
             None => RngMode::Replay,
         };
         Some(Box::new(ScriptedRng { mode, draws: Arc::clone(&self.draws) }))
@@ -223,7 +271,8 @@ fn build(
     draws: &Arc<Mutex<Draws>>,
 ) -> HandshakeState {
     let params: NoiseParams = inputs.protocol_name.parse().unwrap();
-    let resolver = ScriptedResolver { record_label, draws: Arc::clone(draws) };
+    let resolver =
+        ScriptedResolver { record_label, scalar: scalar_shape(&params), draws: Arc::clone(draws) };
     let mut builder = Builder::with_resolver(params.clone(), Box::new(resolver))
         .prologue(&inputs.prologue)
         .unwrap();
@@ -307,6 +356,7 @@ fn generate(protocol_name: &str) -> Value {
     let keypair = |label: &str| {
         let resolver = ScriptedResolver {
             record_label: Some(format!("{protocol_name} {label}")),
+            scalar: scalar_shape(&params),
             draws: Arc::default(),
         };
         Builder::with_resolver(params.clone(), Box::new(resolver)).generate_keypair().unwrap()
@@ -460,7 +510,28 @@ fn mlkem_vectors() {
 
     let names: Vec<&str> = vectors.iter().map(|v| v["protocol_name"].as_str().unwrap()).collect();
     assert_eq!(names, protocol_names(), "the vector file covers the expected protocols");
+    assert_eq!(names.len(), (13 + 47) * KEMS.len());
     for vector in vectors {
         check(vector);
     }
+}
+
+/// Check a vector file in this format that another implementation wrote:
+///
+/// ```text
+/// SNOW_MLKEM_CHECK_VECTORS=/path/to/vectors.json cargo test --features mlkem --test mlkem_vectors
+/// ```
+#[test]
+fn other_vectors() {
+    let Some(path) = std::env::var_os("SNOW_MLKEM_CHECK_VECTORS") else {
+        return;
+    };
+    let text = fs::read_to_string(&path).unwrap();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    let vectors = file["vectors"].as_array().unwrap();
+    assert!(!vectors.is_empty());
+    for vector in vectors {
+        check(vector);
+    }
+    println!("{}: {} vectors checked", path.to_string_lossy(), vectors.len());
 }

@@ -95,6 +95,10 @@ impl CryptoResolver for DefaultResolver {
             #[cfg(not(feature = "mlkem"))]
             DHChoice::Curve448 => None,
             #[cfg(feature = "mlkem")]
+            DHChoice::P384 => Some(Box::<super::mlkem::DhP384>::default()),
+            #[cfg(feature = "mlkem")]
+            DHChoice::P521 => Some(Box::<super::mlkem::DhP521>::default()),
+            #[cfg(feature = "mlkem")]
             DHChoice::NoDh => None,
             #[cfg(feature = "p256")]
             DHChoice::P256 => Some(Box::<P256>::default()),

@@ -186,7 +186,12 @@ impl HandshakeState {
                         // One draw of `priv_len` bytes: the seed the key pair is derived from.
                         let mut seed_buf = [0_u8; MAXKEMKEYPRIVLEN];
                         let seed = &mut seed_buf[..mlkem.e.priv_len()];
-                        self.rng.try_fill_bytes(seed)?;
+                        loop {
+                            self.rng.try_fill_bytes(seed)?;
+                            if mlkem.e.privkey_from_random(seed) {
+                                break;
+                            }
+                        }
                         mlkem.e.set(seed)?;
                     }
                     let pubkey = mlkem.e.pubkey();
@@ -232,7 +237,12 @@ impl HandshakeState {
                     // One draw of `encaps_randomness_len` bytes per encapsulation.
                     let mut randomness_buf = [0_u8; MAXKEMKEYRANDLEN];
                     let randomness = &mut randomness_buf[..randomness_len];
-                    self.rng.try_fill_bytes(randomness)?;
+                    loop {
+                        self.rng.try_fill_bytes(randomness)?;
+                        if mlkem.e.encaps_randomness_from_random(randomness) {
+                            break;
+                        }
+                    }
 
                     let mut secret_buf = [0_u8; MAXKEMKEYSSLEN];
                     let secret = &mut secret_buf[..secret_len];

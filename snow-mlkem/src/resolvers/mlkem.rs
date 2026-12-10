@@ -206,6 +206,13 @@ impl HybridKemKey {
         let zeros = vec![0_u8; output.len()];
         if bool::from(output.ct_eq(&zeros)) { Err(Error::Dh) } else { Ok(()) }
     }
+
+    /// Whether `privkey` is a private key of `dh` as it stands, which for P-384 and P-521 means
+    /// a scalar between 1 and the group order less one.
+    fn is_dh_privkey(dh: &dyn Dh, privkey: &[u8]) -> bool {
+        let mut shaped = privkey.to_vec();
+        dh.privkey_from_random(&mut shaped) && bool::from(shaped.ct_eq(privkey))
+    }
 }
 
 impl KemKey for HybridKemKey {
@@ -234,6 +241,9 @@ impl KemKey for HybridKemKey {
             return Err(Error::Kem);
         }
         let (kem_privkey, dh_privkey) = privkey.split_at(self.kem.priv_len());
+        if !Self::is_dh_privkey(&*self.dh, dh_privkey) {
+            return Err(Error::Kem);
+        }
         self.kem.set(kem_privkey)?;
         self.dh.set(dh_privkey);
 
@@ -252,11 +262,24 @@ impl KemKey for HybridKemKey {
         &self.privkey
     }
 
+    fn privkey_from_random(&self, bytes: &mut [u8]) -> bool {
+        // Any 64 bytes are an ML-KEM seed. The DH function shapes the rest.
+        bytes.get_mut(self.kem.priv_len()..).is_some_and(|dh| self.dh.privkey_from_random(dh))
+    }
+
+    fn encaps_randomness_from_random(&self, bytes: &mut [u8]) -> bool {
+        // Any 32 bytes are an ML-KEM `m`. The rest becomes the fresh DH private key.
+        bytes
+            .get_mut(self.kem.encaps_randomness_len()..)
+            .is_some_and(|dh| self.dh.privkey_from_random(dh))
+    }
+
     fn validate_pubkey(&self, pubkey: &[u8]) -> Result<(), Error> {
         if pubkey.len() != self.pub_len() {
             return Err(Error::Kem);
         }
-        // The DH half is not checked here: see `check_dh_output`.
+        // The DH half is not checked here. A P-384 or P-521 key that is not on the curve fails
+        // at the DH itself, and for 25519 and 448 see `check_dh_output`.
         self.kem.validate_pubkey(&pubkey[..self.kem.pub_len()])
     }
 
@@ -280,6 +303,9 @@ impl KemKey for HybridKemKey {
         let (kem_ciphertext, dh_ciphertext) =
             ciphertext_out.split_at_mut(self.kem.ciphertext_len());
 
+        if !Self::is_dh_privkey(&*self.fresh_dh, dh_privkey) {
+            return Err(Error::Kem);
+        }
         self.kem.encapsulate(kem_randomness, kem_pubkey, kem_secret, kem_ciphertext)?;
 
         self.fresh_dh.set(dh_privkey);
@@ -362,3 +388,116 @@ impl Dh for Dh448 {
         Ok(())
     }
 }
+
+/// The first byte of a SEC 1 compressed point whose y-coordinate is even.
+const SEC1_EVEN_Y: u8 = 0x02;
+
+/// ECDH on a NIST prime curve.
+///
+/// TOTHINK: the draft names `P521` in an example but defines no encoding. This follows
+/// flynn/noise and noise-hybrid:
+///
+/// * A public key is the x-coordinate of its point alone, big-endian at the length of a field
+///   element (the compact representation of RFC 6090). There is no prefix byte and no
+///   y-coordinate.
+/// * A private key is a big-endian scalar of the same length, between 1 and the group order
+///   less one.
+/// * The DH output is the x-coordinate of the shared point, at the same length.
+///
+/// Two points share an x-coordinate, one the negation of the other, and both give the same
+/// output. The one with an even y stands for either. A public key fails the DH if it is not
+/// below the field prime or no point on the curve has it as an x-coordinate. These curves have
+/// prime order, so there are no low-order points.
+macro_rules! nist_dh {
+    ($name:ident, $curve:ident, $noise_name:literal, $len:literal, $top_byte_mask:literal) => {
+        #[doc = concat!("NIST curve ", $noise_name, ", under that name in a protocol name.")]
+        pub(super) struct $name {
+            privkey: [u8; $len],
+            pubkey: [u8; $len],
+            // `None` until a valid private key is set.
+            secret: Option<$curve::SecretKey>,
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self { privkey: [0_u8; $len], pubkey: [0_u8; $len], secret: None }
+            }
+        }
+
+        impl Dh for $name {
+            fn name(&self) -> &'static str {
+                $noise_name
+            }
+
+            fn pub_len(&self) -> usize {
+                $len
+            }
+
+            fn priv_len(&self) -> usize {
+                $len
+            }
+
+            /// A private key that is not a valid scalar leaves this without a key: the public
+            /// key is all zeros and `dh` fails.
+            fn set(&mut self, privkey: &[u8]) {
+                self.privkey = [0_u8; $len];
+                self.pubkey = [0_u8; $len];
+                self.secret = privkey
+                    .get(..$len)
+                    .and_then(|bytes| <&[u8; $len]>::try_from(bytes).ok())
+                    .and_then(|bytes| $curve::SecretKey::from_bytes(&(*bytes).into()).ok());
+                if let Some(secret) = &self.secret {
+                    self.privkey.copy_from_slice(&privkey[..$len]);
+                    let point = $curve::elliptic_curve::sec1::ToSec1Point::to_sec1_point(
+                        &secret.public_key(),
+                        true,
+                    );
+                    self.pubkey.copy_from_slice(&point.as_bytes()[1..]);
+                }
+            }
+
+            fn generate(&mut self, rng: &mut dyn Random) -> Result<(), Error> {
+                let mut bytes = [0_u8; $len];
+                loop {
+                    rng.try_fill_bytes(&mut bytes)?;
+                    if self.privkey_from_random(&mut bytes) {
+                        break;
+                    }
+                }
+                self.set(&bytes);
+                Ok(())
+            }
+
+            fn pubkey(&self) -> &[u8] {
+                &self.pubkey
+            }
+
+            fn privkey(&self) -> &[u8] {
+                &self.privkey
+            }
+
+            /// Clears the bits of the first byte that the group order does not reach, then
+            /// accepts the result if it is a scalar between 1 and the order less one.
+            fn privkey_from_random(&self, bytes: &mut [u8]) -> bool {
+                let Ok(bytes) = <&mut [u8; $len]>::try_from(bytes) else {
+                    return false;
+                };
+                bytes[0] &= $top_byte_mask;
+                $curve::SecretKey::from_bytes(&(*bytes).into()).is_ok()
+            }
+
+            fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), Error> {
+                let secret = self.secret.as_ref().ok_or(Error::Dh)?;
+                let mut point = [SEC1_EVEN_Y; 1 + $len];
+                point[1..].copy_from_slice(pubkey.get(..$len).ok_or(Error::Dh)?);
+                let public = $curve::PublicKey::from_sec1_bytes(&point).map_err(|_| Error::Dh)?;
+                let shared = secret.diffie_hellman(&public);
+                out.get_mut(..$len).ok_or(Error::Dh)?.copy_from_slice(shared.raw_secret_bytes());
+                Ok(())
+            }
+        }
+    };
+}
+
+nist_dh!(DhP384, p384, "P384", 48, 0xff);
+nist_dh!(DhP521, p521, "P521", 66, 0x01);

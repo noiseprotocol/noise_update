@@ -43,8 +43,9 @@ ring-accelerated = ["ring-resolver", "default-resolver", "use-blake2", "use-curv
 vector-tests = []
 hfs = []
 # Experimental "mlkem" pattern modifier (see ../noisevx/NoiseMLKEM.md).
-# Builds on the hfs parameter plumbing, and pulls in ML-KEM and X448 for the default resolver.
-mlkem = ["hfs", "default-resolver", "dep:libcrux-ml-kem", "dep:x448"]
+# Builds on the hfs parameter plumbing, and pulls in ML-KEM, X448, P-384 and P-521 for the default
+# resolver.
+mlkem = ["hfs", "default-resolver", "dep:libcrux-ml-kem", "dep:x448", "dep:p384", "dep:p521"]
 risky-raw-split = []
 
 # Backwards-compatibility aliases
@@ -103,6 +104,8 @@ libcrux-ml-kem = { version = "0.0.12", optional = true, default-features = false
     "mlkem1024",
 ] }
 x448 = { version = "=0.14.0-pre.12", optional = true, default-features = false }
+p384 = { version = "0.14", default-features = false, features = ["ecdh"], optional = true }
+p521 = { version = "0.14", default-features = false, features = ["ecdh"], optional = true }
 pqcrypto-traits = { version = "0.3", optional = true }
 
 # ring crypto provider

@@ -47,6 +47,12 @@ pub enum DHChoice {
     /// The P-256 elliptic curve.
     P256,
     #[cfg(feature = "mlkem")]
+    /// The NIST P-384 elliptic curve, with public keys that are an x-coordinate alone.
+    P384,
+    #[cfg(feature = "mlkem")]
+    /// The NIST P-521 elliptic curve, with public keys that are an x-coordinate alone.
+    P521,
+    #[cfg(feature = "mlkem")]
     /// No DH function at all: an "mlkem" protocol that names only a KEM (e.g. `MLKEM768`).
     /// This never appears in a protocol name.
     NoDh,
@@ -62,6 +68,10 @@ impl FromStr for DHChoice {
             "448" => Ok(Curve448),
             #[cfg(feature = "p256")]
             "P256" => Ok(P256),
+            #[cfg(feature = "mlkem")]
+            "P384" => Ok(P384),
+            #[cfg(feature = "mlkem")]
+            "P521" => Ok(P521),
             _ => Err(PatternProblem::UnsupportedDhType.into()),
         }
     }
@@ -313,8 +323,9 @@ impl NoiseParams {
                 return Err(PatternProblem::UnsupportedKemType.into());
             }
             // TOTHINK: the draft's example "MLKEM768+P521" uses a DH name that Noise does not
-            // define. Any DH function this build knows is accepted here: 25519, 448, and P256
-            // if that feature is on.
+            // define. Any DH function this build knows is accepted here: 25519, 448, P384 and
+            // P521 (see `nist_dh` in the resolver for their encoding), and P256 if that feature
+            // is on.
             let dh = match second {
                 Some(name) => name.parse()?,
                 None => DHChoice::NoDh,
@@ -586,6 +597,12 @@ mod mlkem_tests {
 
         let p: NoiseParams = "Noise_IKnoss+psk0+mlkem_MLKEM768_AESGCM_SHA256".parse().unwrap();
         assert_eq!((p.dh, p.kem), (DHChoice::NoDh, Some(KemChoice::MlKem768)));
+
+        // The second example name in the draft.
+        let p: NoiseParams = "Noise_IKnoss+psk0+mlkem_MLKEM768+P521_AESGCM_SHA256".parse().unwrap();
+        assert_eq!((p.dh, p.kem), (DHChoice::P521, Some(KemChoice::MlKem768)));
+        let p: NoiseParams = "Noise_NNmlkem_MLKEM1024+P384_AESGCM_SHA256".parse().unwrap();
+        assert_eq!((p.dh, p.kem), (DHChoice::P384, Some(KemChoice::MlKem1024)));
 
         // The KEM comes first in an "mlkem" name, and a KEM is required.
         assert!("Noise_NNmlkem_25519+MLKEM768_ChaChaPoly_SHA256".parse::<NoiseParams>().is_err());
