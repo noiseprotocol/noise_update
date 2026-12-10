@@ -38,7 +38,9 @@ Smaller changes are in `Cargo.toml`, `src/builder.rs`, `src/constants.rs`, `src/
 snow's other vector files use: a `vectors` list whose entries have `protocol_name`,
 `init_prologue`, `init_psks`, `init_static`, `init_ephemeral`, `init_remote_static`, the `resp_`
 counterparts, `handshake_hash`, and `messages` with a `payload` and `ciphertext` each. All values
-are hex. The last two messages of each vector are transport messages.
+are hex. The last four messages of each vector are transport messages. The parties alternate,
+the initiator first, so each sends two and each key is used with the nonces 0 and 1. In the
+one-way pattern N the initiator sends all four.
 
 ML-KEM needs more inputs than DH, so three things differ:
 

@@ -94,9 +94,9 @@ def vector(table, protocol_name, comment, init_static, resp_static, init_ephemer
         messages.append({"payload": payload.hex(), "ciphertext": ciphertext.hex()})
     keys = init.ss.split()
     assert keys == resp.ss.split()
-    for j, key in enumerate(keys):
+    for j in range(4):  # two from each party, alternating, the initiator first
         payload = f"transport message {j}".encode()
-        ciphertext = init.ss.cipher.encrypt(key, 0, b"", payload)
+        ciphertext = init.ss.cipher.encrypt(keys[j % 2], j // 2, b"", payload)
         messages.append({"payload": payload.hex(), "ciphertext": ciphertext.hex()})
     result = {
         "protocol_name": protocol_name,

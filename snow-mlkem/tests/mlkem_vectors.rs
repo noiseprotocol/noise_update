@@ -14,6 +14,8 @@
 //!   encapsulation that party performs, in order: the 32-byte ML-KEM `m`, followed for a hybrid
 //!   by the private key of the fresh DH key pair.
 //! * `handshake_hash` is the final `h`.
+//! * The last four `messages` are transport messages. The parties alternate, the initiator
+//!   first, so each sends two. In the one-way pattern N the initiator sends all four.
 //!
 //! To write the file again after a change to the draft:
 //!
@@ -73,6 +75,9 @@ const KEMS: &[&str] = &[
 const CIPHERS: &[&str] = &["ChaChaPoly", "AESGCM"];
 const HASHES: &[&str] = &["SHA256", "SHA512", "BLAKE2s", "BLAKE2b"];
 const NONCE_LEN: usize = 16;
+/// Transport messages after the handshake: two from each party, or all from the initiator of a
+/// one-way pattern, so that each key is used with the nonces 0 and 1.
+const TRANSPORT_MESSAGES: usize = 4;
 
 /// The protocol names with vectors: every pattern and every single-PSK placement, with every KEM
 /// choice. Ciphers and hashes rotate.
@@ -385,7 +390,7 @@ fn generate(protocol_name: &str) -> Value {
             .then(|| init_static.public.clone()),
         // "N" is the only pattern here without an "e" token.
         init_ephemeral: (!pattern.is_oneway()).then(|| ephemeral.private.clone()),
-        payloads: (0..handshake_messages + 2)
+        payloads: (0..handshake_messages + TRANSPORT_MESSAGES)
             .map(|i| format!("NoiseMLKEM payload {i}").into_bytes())
             .collect(),
     };
