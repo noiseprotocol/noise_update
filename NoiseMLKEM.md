@@ -112,3 +112,7 @@ Noise_NX1mlkem_MLKEM1024+P521_ChaChaPoly_SHA512
 Noise_IKnoss+psk0+mlkem_MLKEM768+448_AESGCM_SHA256
 
 Noise_X1X1mlkem_MLKEM1024_AESGCM_SHA256
+
+## Acknowledgements
+
+(Post-quantum WireGuard, PQNoise, others TBD)
