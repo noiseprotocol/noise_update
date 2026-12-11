@@ -10,7 +10,7 @@ The "mlkem" modifier does the following:
   - Replaces "ee" with "ekem"
   - Adds an "r" after any "psk" (for a 16-byte random nonce)
 
-The "mlkem" modifier can be applied to patterns with PSKs, e.g. "IKnoss+psk2+mlkem".  Not counting PSK patterns, these rules yield the 13 patterns below.
+The "mlkem" modifier can be applied to patterns with PSKs, e.g. "NKpsk2+mlkem".  Not counting PSK patterns, these rules yield the 13 patterns below.
 
 MLKEM patterns require the "MLKEM768" or "MLKEM1024" public key algorithm to be specified, or they can be combined with a DH algorithm by adding it afterwards, e.g. "MLKEM768+448".  This combination yields hybrid public keys, ciphertexts, and shared secrets which are - in each case - just a concatenation of the fixed-length MLKEM component followed by the fixed-length DH component (for a DH "ciphertext" generate a fresh key pair and use the public key).
 
@@ -99,9 +99,16 @@ The tokens are processed as follows, very similar to the Noise spec except for d
     -> skem                         -> es
 ```
 
+## Named KEM and DH functions
 
-## Example names
+The "mlkem" patterns shall only be used with "MLKEM768" and "MLKEM1024" as the first algorithm listed.  MLKEM768 and MLKEM1024 are defined in FIPS 203.  Invalid public keys must abort the handshake.
 
-Noise_NX1mlkem_MLKEM1024+448_ChaChaPoly_SHA512
+NIST "P384" and "P521" are DH functions as per RFC 6090 (x-coordinate only, big-endian, giving public keys and DH outputs of 48 and 66 bytes, respectively).  Invalid public keys (greater than or equal to the field prime, or not on the curve) must abort the handshake.
+
+## Example patterns
+
+Noise_NX1mlkem_MLKEM1024+P384_ChaChaPoly_SHA512
 
 Noise_IKnoss+psk0+mlkem_MLKEM768+P521_AESGCM_SHA256
+
+Noise_NX1mlkem_MLKEM1024+448_AESGCM_SHA256
