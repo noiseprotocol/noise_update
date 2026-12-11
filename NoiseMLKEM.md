@@ -107,8 +107,8 @@ NIST "P384" and "P521" are DH functions as per RFC 6090 (x-coordinate only, big-
 
 ## Example patterns
 
-Noise_NX1mlkem_MLKEM1024+P384_ChaChaPoly_SHA512
+Noise_NX1mlkem_MLKEM1024+P521_ChaChaPoly_SHA512
 
-Noise_IKnoss+psk0+mlkem_MLKEM768+P521_AESGCM_SHA256
+Noise_IKnoss+psk0+mlkem_MLKEM768+448_AESGCM_SHA256
 
-Noise_NX1mlkem_MLKEM1024+448_AESGCM_SHA256
+Noise_X1X1mlkem_MLKEM1024_AESGCM_SHA256
